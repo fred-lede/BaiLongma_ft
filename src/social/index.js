@@ -39,7 +39,7 @@ export async function restartConnector(platform, { pushMessage, emitEvent } = {}
 
   const starters = {
     discord: () => startDiscordConnector({ pushMessage, emitEvent }),
-    'wechat-clawbot': () => startClawbotConnector({ pushMessage, emitEvent }),
+    'wechat-clawbot': () => startClawbotConnector({ pushMessage, emitEvent, allowQrLogin: true }),
     telegram: () => startTelegramConnector({ pushMessage, emitEvent }),
     feishu: () => startFeishuConnector({ pushMessage, emitEvent }),
   }

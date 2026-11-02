@@ -147,10 +147,12 @@ export class HotspotEarth {
 
     this.animFrame = null;
     this._bound = {};
+    this.disposed = false;
   }
 
   async init() {
     const T = await loadThree();
+    if (this.disposed) return null;
 
     // ── 场景 ──────────────────────────────────────────────
     this.scene = new T.Scene();
@@ -194,6 +196,11 @@ export class HotspotEarth {
       load(TEX.specular),
       load(TEX.clouds),
     ]);
+    // 面板在贴图加载期间被关闭时，不能在后台继续完成场景初始化。
+    if (this.disposed) {
+      [earthTex, normalTex, specTex, cloudTex].forEach((texture) => texture?.dispose?.());
+      return null;
+    }
     [earthTex, cloudTex].forEach((tex) => {
       if (tex && T.SRGBColorSpace) tex.colorSpace = T.SRGBColorSpace;
     });
@@ -272,18 +279,14 @@ export class HotspotEarth {
     // ── 热点标记 ──────────────────────────────────────────
     this._buildHotspots(T);
 
-    // ── 初始隐藏（等 triggerAppear 再显示，防止贴图加载完后闪现）──
-    this.earth.scale.setScalar(0);
-    if (this.clouds) this.clouds.scale.setScalar(0);
-    this.atmo.scale.setScalar(0);
-    this.atmo2.scale.setScalar(0);
-    this.stars.material.opacity = 0;
-
     // ── 事件监听 ──────────────────────────────────────────
     this._bindEvents();
 
-    // ── 开始渲染循环 ──────────────────────────────────────
-    this._animate();
+    // 只有真实首帧成功提交后才报告初始化完成。持续动画由面板生命周期在可见时
+    // 调用 resume() 启动，避免面板已关闭但贴图刚加载完时短暂创建后台循环。
+    this._checkResize();
+    this.renderer.render(this.scene, this.camera);
+    return this;
   }
 
   _buildHotspots(T) {
@@ -362,6 +365,7 @@ export class HotspotEarth {
   }
 
   _animate() {
+    if (this.disposed || !this.renderer || !this.scene || !this.camera) return;
     this.animFrame = requestAnimationFrame(() => this._animate());
 
     // 入场动画（弹簧效果）
@@ -439,8 +443,28 @@ export class HotspotEarth {
     if (!this.animFrame && this.renderer) this._animate();
   }
 
+  // 新建场景首次展示时，从缩小状态开始动画，并同步提交第一个非空帧。
+  // 生命周期控制器会在本方法成功返回后才撤掉加载反馈。
+  present() {
+    this.triggerAppear();
+    this.resume();
+    return this;
+  }
+
+  isUsable() {
+    if (this.disposed || !this.canvas || !this.renderer || !this.scene || !this.camera) return false;
+    try {
+      return !this.renderer.getContext?.().isContextLost?.();
+    } catch {
+      return false;
+    }
+  }
+
   dispose() {
+    if (this.disposed) return null;
+    this.disposed = true;
     if (this.animFrame) cancelAnimationFrame(this.animFrame);
+    this.animFrame = null;
     const c = this.canvas;
     const b = this._bound;
     if (b.onDown)  c.removeEventListener('mousedown',  b.onDown);
@@ -451,7 +475,41 @@ export class HotspotEarth {
     if (b.onMove)  c.removeEventListener('touchmove',  b.onMove);
     if (b.onUp)    c.removeEventListener('touchend',   b.onUp);
     if (b.onWheel) c.removeEventListener('wheel',      b.onWheel);
+    this.scene?.traverse((node) => {
+      node.geometry?.dispose?.();
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      for (const material of materials) {
+        if (!material) continue;
+        for (const value of Object.values(material)) {
+          if (value?.isTexture) value.dispose?.();
+        }
+        material.dispose?.();
+      }
+    });
+    this.renderer?.renderLists?.dispose?.();
     this.renderer?.dispose();
+    // WebGLRenderer.dispose() 会清空 three 的缓存；强制丢失 context 可立即归还 GPU 资源。
+    this.renderer?.forceContextLoss?.();
+
+    // WEBGL_lose_context 会让当前 canvas 继续绑定一个已丢失的 context。若下次打开热点
+    // 仍复用它，新的 WebGLRenderer 可能只能拿到这个失效 context，最终显示为空白。
+    // 原位换成无事件监听、无 WebGL context 的新 canvas，既保留立即回收 GPU 的策略，
+    // 又让下一次懒加载可以创建全新的 context。
+    let replacementCanvas = null;
+    if (c?.parentNode && typeof c.cloneNode === 'function' && typeof c.replaceWith === 'function') {
+      replacementCanvas = c.cloneNode(false);
+      c.replaceWith(replacementCanvas);
+    }
+    this.canvas = null;
     this.renderer = null;
+    this.scene = null;
+    this.camera = null;
+    this.earth = null;
+    this.clouds = null;
+    this.atmo = null;
+    this.atmo2 = null;
+    this.stars = null;
+    this.hotspots = null;
+    return replacementCanvas;
   }
 }

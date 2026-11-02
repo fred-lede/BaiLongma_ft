@@ -7,6 +7,7 @@ const apiUrl = (path) => `${API}${path}`
 let docActive = false
 let currentTopicId = null
 let currentDoc = null
+let previousFocus = null
 
 const $ = (id) => document.getElementById(id)
 
@@ -53,9 +54,12 @@ function renderSection(idx) {
   const section = currentDoc.sections[idx]
   const content = $('dp-content')
   if (content) {
+    content.scrollTop = 0
     content.innerHTML = `
+      <div class="dp-section-kicker">使用指南 / ${String(idx + 1).padStart(2, '0')}</div>
       <div class="dp-section-title">${section.title}</div>
       <div class="dp-section-body">${formatContent(section.content)}</div>
+      ${section.image ? `<figure class="dp-figure"><img src="${section.image}" alt="${section.imageAlt || section.title}" loading="lazy"><figcaption>${section.imageAlt || section.title} · 界面示意，未使用真实账号</figcaption></figure>` : ''}
     `
   }
 
@@ -70,26 +74,14 @@ function renderSection(idx) {
 
 function formatContent(text) {
   if (!text) return ''
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    // URL 转链接
-    .replace(/(https?:\/\/[^\s\)]+)/g, '<a href="$1" target="_blank" rel="noopener" class="dp-link">$1</a>')
-    // ■ 分组标题
-    .replace(/^■ (.+)$/gm, '<div class="dp-bullet">■ $1</div>')
-    // → 箭头项
-    .replace(/^→ (.+)$/gm, '<div class="dp-arrow-item">→ $1</div>')
-    // · 子项（允许前导缩进，如工具清单），缩进一级
-    .replace(/^\s*· (.+)$/gm, '<div class="dp-subitem"><span class="dp-subitem-mark">·</span> $1</div>')
-    // - 子项（允许前导缩进，如架构说明），缩进一级
-    .replace(/^[ \t]*- (.+)$/gm, '<div class="dp-subitem"><span class="dp-subitem-mark">–</span> $1</div>')
-    // 数字列表
-    .replace(/^(\d+)\. (.+)$/gm, '<div class="dp-list-item"><span class="dp-list-num">$1.</span> $2</div>')
-    // ① ② 等圆圈数字
-    .replace(/^([①②③④⑤⑥⑦⑧⑨]) (.+)$/gm, '<div class="dp-list-item"><span class="dp-list-num">$1</span> $2</div>')
-    // 换行
-    .replace(/\n/g, '<br>')
+  const escape = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+  return text.split(/\n\s*\n/).map(block => `<div class="dp-paragraph">${block.split('\n').map(line => {
+    const safe = escape(line).replace(/(https?:\/\/[^\s)]+)/g, '<a href="$1" target="_blank" rel="noopener" class="dp-link">$1</a>')
+    if (/^■ /.test(line)) return `<div class="dp-bullet">${safe.slice(2)}</div>`
+    const step = safe.match(/^(\d+\.|[①②③④⑤⑥⑦⑧⑨]) (.+)$/)
+    if (step) return `<div class="dp-list-item"><span class="dp-list-num">${step[1]}</span><span>${step[2]}</span></div>`
+    return `<div>${safe}</div>`
+  }).join('')}</div>`).join('')
 }
 
 function renderDoc(doc) {
@@ -116,7 +108,6 @@ function renderDoc(doc) {
   renderNav(doc.sections, 0)
   renderSection(0)
   renderProviders(doc.providers)
-  renderInlineConfig(doc.id)
 }
 
 // ── 数据获取 ─────────────────────────────────────────────────────────────────
@@ -136,12 +127,17 @@ async function fetchDoc(topicId) {
 async function loadTopic(topicId) {
   if (!topicId) return
   currentTopicId = topicId
+  currentDoc = null
+  if ($('dp-nav')) $('dp-nav').innerHTML = ''
+  renderProviders([])
 
   const content = $('dp-content')
   if (content) content.innerHTML = '<div class="dp-loading">加载中...</div>'
 
   const doc = await fetchDoc(topicId)
+  if (currentTopicId !== topicId) return
   if (doc) renderDoc(doc)
+  else if (content) content.innerHTML = '<div class="dp-loading">暂时无法加载说明，请稍后重新选择主题。</div>'
 }
 
 // ── 状态上报 ─────────────────────────────────────────────────────────────────
@@ -154,35 +150,21 @@ function reportDocPanelState(visible, topicId, source = 'brain-ui') {
   }).catch(() => {})
 }
 
-// ── TTL 计时显示 ──────────────────────────────────────────────────────────────
-
-let ttlTimer = null
-
-function startTTLDisplay() {
-  let remaining = 30 * 60 // 秒
-  const el = $('dp-footer-ttl')
-  if (ttlTimer) clearInterval(ttlTimer)
-  ttlTimer = setInterval(() => {
-    remaining = Math.max(0, remaining - 1)
-    const min = Math.ceil(remaining / 60)
-    if (el) el.textContent = remaining > 0 ? `上下文有效期 ${min} 分钟` : '上下文已过期'
-    if (remaining === 0) clearInterval(ttlTimer)
-  }, 1000)
-}
-
-function stopTTLDisplay() {
-  if (ttlTimer) clearInterval(ttlTimer)
-  ttlTimer = null
-}
-
 // ── 面板开关 ──────────────────────────────────────────────────────────────────
 
 function setPanelVisible(visible, topicId, source = 'brain-ui') {
+  if (visible && !docActive) previousFocus = document.activeElement
   docActive = visible
   document.body.classList.toggle('doc-panel-mode', visible)
 
   const panel = $('doc-panel')
-  if (panel) panel.classList.toggle('dp-visible', visible)
+  if (panel) {
+    panel.classList.toggle('dp-visible', visible)
+    panel.inert = !visible
+    panel.setAttribute('aria-hidden', String(!visible))
+    if (visible) $('dp-close-btn')?.focus({ preventScroll: true })
+    else if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
+  }
 
   reportDocPanelState(visible, topicId, source)
 }
@@ -192,13 +174,11 @@ export function setDocPanelMode(visible, { topicId = null, source = 'brain-ui' }
 
   if (!nextVisible) {
     setPanelVisible(false, currentTopicId, source)
-    stopTTLDisplay()
     return
   }
 
   const topic = topicId || currentTopicId || 'voice_config'
   setPanelVisible(true, topic, source)
-  startTTLDisplay()
 
   if (topic !== currentTopicId || !currentDoc) {
     loadTopic(topic)
@@ -507,13 +487,12 @@ async function renderInlineConfig(topicId) {
   cfgEl.innerHTML = buildConfigHTML(topicId)
   bindConfigForm(topicId)
 }
-
 // ── 初始化 ────────────────────────────────────────────────────────────────────
 
-// Tab 分组：把"配置类"（需要动手填 Key）与"关于白龙马"（讲解型自知识）分开，
+// 使用指南与关于白龙马按主题分组，
 // 顺序即展示顺序。topic 不存在于 /docs 时自动跳过，无需手动同步。
 const TAB_GROUPS = [
-  { label: '配置', topics: ['model_config', 'voice_asr', 'voice_tts', 'voice_config', 'wechat_config'] },
+  { label: '使用指南', topics: ['model_config', 'voice_asr', 'voice_tts', 'voice_config', 'wechat_config'] },
   { label: '关于白龙马', topics: ['self_architecture', 'ui_design'] },
 ]
 
@@ -522,7 +501,7 @@ const TAB_SHORT_LABELS = {
   model_config: '模型',
   voice_asr: '语音识别',
   voice_tts: '语音合成',
-  voice_config: '语音配置',
+  voice_config: '语音入门',
   wechat_config: '微信',
   self_architecture: '架构机制',
   ui_design: '界面设计',
@@ -571,6 +550,13 @@ export async function initDocPanel() {
   // 绑定关闭按钮
   const closeBtn = $('dp-close-btn')
   if (closeBtn) closeBtn.addEventListener('click', () => setDocPanelMode(false, { source: 'user_close' }))
+
+  $('doc-panel')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && docActive) {
+      event.stopPropagation()
+      setDocPanelMode(false, { source: 'user_close' })
+    }
+  })
 
   // 数据化渲染 Tab（分组 + 自动包含新主题）
   await renderTabs()

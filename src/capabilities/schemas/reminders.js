@@ -4,7 +4,7 @@ export const remindersSchemas = {
     type: 'function',
     function: {
       name: 'manage_reminder',
-      description: 'Manage reminders: create one-off/daily/weekly/monthly reminders, list them, or cancel them. When due, the system sends you a system message so you can continue execution. One-off reminders with the same target_id and minute are merged to avoid duplicate triggers. After creating a reminder, call send_message to tell the user.',
+      description: 'Manage reminders: create one-off/daily/weekly/monthly reminders, list them, or cancel them. When due, the system sends you a system message so you can continue execution. One-off reminders with the same target_id and minute are merged to avoid duplicate triggers. In a user-requested turn, confirm a newly created reminder in the reply. During an autonomous TICK, decide separately whether creating it and notifying anyone are appropriate; one does not force the other.',
       parameters: {
         type: 'object',
         properties: {
@@ -60,7 +60,7 @@ export const remindersSchemas = {
     type: 'function',
     function: {
       name: 'manage_prefetch_task',
-      description: 'Manage prefetch tasks. The system automatically fetches these URLs before each startup and injects them into context, so fetch_url is not needed again. Suitable for recurring information such as weather, news, and prices.',
+      description: 'Manage prefetch tasks. The system automatically fetches these URLs before each startup and injects them into context, so the Agent does not need to browse them again. Suitable for recurring information such as weather, news, and prices.',
       parameters: {
         type: 'object',
         properties: {

@@ -6,8 +6,8 @@ const IS_LINUX = PLATFORM === 'linux'
 // Windows: 把控制台代码页切到 UTF-8，避免中文 stdout 显示为乱码。
 // 用 stdio:'ignore'+windowsHide：绝不能用 stdio:'inherit' —— 在 Electron 主进程启动最早期
 // 让 chcp 子进程继承 stdout 句柄，会搅乱本进程的 stdout，导致后续 console.log 写到一定量后
-// 阻塞、整个后端 bootstrap 卡死（实测）。控制台中文显示的可靠修复在 npm 的 start/dev/
-// start:backend 脚本里（启动前 `chcp 65001 >nul`，在真正显示输出的那个控制台里设码页）；
+// 阻塞、整个后端 bootstrap 卡死（实测）。npm 的 start/dev/start:backend 通过
+// scripts/start.mjs 在 Windows 启动前设置 UTF-8 代码页；
 // 这里只作无副作用的兜底。
 if (IS_WIN) {
   try {
@@ -15,19 +15,44 @@ if (IS_WIN) {
   } catch (_) {}
 }
 
-const { app, BrowserWindow, shell, dialog, Menu, ipcMain, Tray, nativeImage, clipboard } = require('electron')
+const { app, BrowserWindow, session, shell, dialog, Menu, ipcMain, Tray, nativeImage, clipboard, systemPreferences } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const net = require('net')
 const http = require('http')
+const https = require('https')
 const { EventEmitter } = require('events')
 const { pathToFileURL } = require('url')
 const { autoUpdater } = require('electron-updater')
 const wakeWord = require('./wake-word.cjs')
 const devLight = require('./dev-board-light.cjs')
+const { createSafeStorageNotice } = require('./safe-storage-notice.cjs')
+const { configureBundledNodeRuntime } = require('./playwright-runtime.cjs')
+const { createTrustedWindowSenderGuard } = require('./trusted-window-senders.cjs')
+const { hasPackagedUpdaterConfig } = require('./updater-config.cjs')
+
+// The ESM backend is imported into this Electron main process. Expose the
+// main-process-only permission API without requiring ESM modules to import the
+// special Electron built-in module themselves.
+globalThis.bailongmaSystemPreferences = systemPreferences
 
 const IS_DEV = !app.isPackaged
 const WINDOWS_APP_USER_MODEL_ID = 'com.xiaoyuanda.bailongma'
+const WINDOWS_TITLE_BAR_HEIGHT = 38
+const WINDOWS_TITLE_BAR_THEMES = Object.freeze({
+  startup: { color: '#0b0d10', symbolColor: '#e7edf3' },
+  midnight: { color: '#111821', symbolColor: '#f3f5fb' },
+  phosphor: { color: '#050806', symbolColor: '#c8f0c8' },
+  violet: { color: '#0d0a1a', symbolColor: '#e4deff' },
+  rose: { color: '#1a0f16', symbolColor: '#f4e0e4' },
+  arctic: { color: '#f5f7f9', symbolColor: '#1a2330' },
+  sand: { color: '#f2ede3', symbolColor: '#2a231a' },
+})
+
+function windowsTitleBarOverlay(theme = 'startup') {
+  const colors = WINDOWS_TITLE_BAR_THEMES[theme] || WINDOWS_TITLE_BAR_THEMES.midnight
+  return { ...colors, height: WINDOWS_TITLE_BAR_HEIGHT }
+}
 
 function resolvePortableRoot() {
   if (IS_DEV) return null
@@ -47,10 +72,91 @@ if (PORTABLE_USER_DIR) {
 }
 
 const USER_DIR = app.getPath('userData')
+const UI_LANGUAGE_FILE = path.join(USER_DIR, 'ui-language.json')
+
+function normalizeUiLanguage(value) {
+  const locale = String(value || '').trim().replaceAll('_', '-').toLowerCase()
+  if (locale === 'en' || locale.startsWith('en-')) return 'en-US'
+  if (locale === 'zh' || locale === 'zh-cn' || locale === 'zh-hans' || locale.startsWith('zh-hans-')) return 'zh-CN'
+  return null
+}
+
+function readSavedUiLanguage() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(UI_LANGUAGE_FILE, 'utf8'))
+    return normalizeUiLanguage(parsed?.locale)
+  } catch {
+    return null
+  }
+}
+
+let nativeUiLanguage = readSavedUiLanguage()
+
+function getNativeUiLanguage() {
+  if (nativeUiLanguage) return nativeUiLanguage
+  try { nativeUiLanguage = normalizeUiLanguage(app.getLocale()) } catch {}
+  return nativeUiLanguage || 'zh-CN'
+}
+
+const NATIVE_UI_MESSAGES = Object.freeze({
+  'zh-CN': { showMain: '显示主界面', quit: '退出' },
+  'en-US': { showMain: 'Show Main Window', quit: 'Quit' },
+})
+
+function nativeUiText(key) {
+  return NATIVE_UI_MESSAGES[getNativeUiLanguage()]?.[key] || NATIVE_UI_MESSAGES['zh-CN'][key] || key
+}
+
+function setNativeUiLanguage(locale) {
+  const normalized = normalizeUiLanguage(locale)
+  if (!normalized) throw new Error(`Unsupported UI locale: ${locale}`)
+  const changed = nativeUiLanguage !== normalized
+  nativeUiLanguage = normalized
+  if (changed || !fs.existsSync(UI_LANGUAGE_FILE)) {
+    try {
+      const tmp = `${UI_LANGUAGE_FILE}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({ locale: normalized }, null, 2), 'utf8')
+      fs.renameSync(tmp, UI_LANGUAGE_FILE)
+    } catch (error) {
+      console.warn('[ui-language] failed to persist locale:', error?.message || error)
+    }
+  }
+  refreshTrayContextMenu()
+  return normalized
+}
+
 const CODE_ROOT = app.getAppPath()
 const RESOURCE_ROOT = CODE_ROOT
 const BACKEND_ENTRY = path.join(CODE_ROOT, 'src', 'index.js')
 const STARTUP_PAGE = path.join(__dirname, 'startup.html')
+const BUNDLED_NODE_EXECUTABLE = configureBundledNodeRuntime({
+  isPackaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+  projectRoot: CODE_ROOT,
+})
+
+function isTlsBackend() {
+  return Boolean(
+    process.env.BAILONGMA_TLS_PFX
+    || (process.env.BAILONGMA_TLS_CERT && process.env.BAILONGMA_TLS_KEY)
+  )
+}
+
+function backendUrl(port, pathname = '/') {
+  return `${isTlsBackend() ? 'https' : 'http'}://127.0.0.1:${port}${pathname}`
+}
+
+app.on('certificate-error', (event, _webContents, url, _error, _certificate, callback) => {
+  try {
+    const parsed = new URL(url)
+    if (isTlsBackend() && ['127.0.0.1', 'localhost', '::1'].includes(parsed.hostname)) {
+      event.preventDefault()
+      callback(true)
+      return
+    }
+  } catch {}
+  callback(false)
+})
 
 const STARTUP_STEPS = [
   { id: 'port', label: '准备本地端口', detail: '锁定 3721 或备用端口' },
@@ -133,6 +239,17 @@ function getAppIconPath({ trayIcon = false } = {}) {
   if (IS_MAC) return path.join(RESOURCE_ROOT, 'build', 'icon.png')
   if (IS_LINUX) return path.join(RESOURCE_ROOT, 'build', 'icon.png')
   return path.join(RESOURCE_ROOT, 'build', trayIcon ? 'icon.png' : 'icon.png')
+}
+
+function createTrayImage() {
+  const trayImage = nativeImage.createFromPath(getAppIconPath({ trayIcon: true }))
+  if (!IS_MAC) return trayImage
+
+  // macOS does not scale an oversized status item for us. Passing the 512px app
+  // icon directly makes the tray item (and its menu) hundreds of pixels wide.
+  // Keep the full-colour icon instead of treating its opaque background as a
+  // template mask, and constrain only the macOS tray copy to the menu-bar size.
+  return trayImage.resize({ width: 16, height: 16, quality: 'best' })
 }
 
 const SCREENSHOT_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'])
@@ -319,6 +436,20 @@ function applyGpuPreference() {
 applyGpuPreference()
 
 let mainWindow = null
+const browserEmbedSenderGuard = createTrustedWindowSenderGuard({
+  getMainWindow: () => mainWindow,
+})
+const safeStorageNotice = createSafeStorageNotice({
+  dialog,
+  platform: PLATFORM,
+  consentFile: path.join(USER_DIR, 'safe-storage-consent.json'),
+  parentWindow: () => (
+    mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  ),
+})
+globalThis.bailongmaRequestSafeStorageAccessSync = purpose => (
+  safeStorageNotice.requestSync(purpose)
+)
 let backendPort = 0
 let tray = null
 let focusBannerWindow = null
@@ -354,10 +485,62 @@ function sendUpdaterStatus(payload = {}) {
   })
 }
 
+const EXPECTED_BETTER_SQLITE3_VERSION = require('../package.json').dependencies?.['better-sqlite3']
+
+function validatePackagedNativeModules() {
+  if (IS_DEV) return
+  const appPath = app.getAppPath()
+  if (!appPath || !appPath.endsWith('.asar')) return
+
+  const unpackedRoot = `${appPath}.unpacked`
+  const moduleRoot = path.join(unpackedRoot, 'node_modules', 'better-sqlite3')
+  const virtualModuleRoot = path.join(appPath, 'node_modules', 'better-sqlite3')
+  const nativePath = path.join(moduleRoot, 'build', 'Release', 'better_sqlite3.node')
+  const issues = []
+
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(EXPECTED_BETTER_SQLITE3_VERSION || '')) {
+    issues.push(`better-sqlite3 must use an exact package version; found ${EXPECTED_BETTER_SQLITE3_VERSION || 'missing'}`)
+  }
+
+  try {
+    const nativeStat = fs.statSync(nativePath)
+    if (!nativeStat.isFile() || nativeStat.size < 1024) {
+      issues.push(`Invalid native binding: ${nativePath}`)
+    }
+  } catch {
+    issues.push(`Missing native binding: ${nativePath}`)
+  }
+
+  const packagePath = path.join(virtualModuleRoot, 'package.json')
+  try {
+    const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf-8'))
+    if (pkg?.version !== EXPECTED_BETTER_SQLITE3_VERSION) {
+      issues.push(`Unexpected better-sqlite3 version ${pkg?.version || 'unknown'}; expected ${EXPECTED_BETTER_SQLITE3_VERSION}`)
+    }
+  } catch (err) {
+    issues.push(`Unreadable better-sqlite3 package.json: ${err.message}`)
+  }
+
+  for (const rel of ['lib/index.js', 'lib/database.js', 'lib/sqlite-error.js']) {
+    const filePath = path.join(virtualModuleRoot, rel)
+    if (!fs.existsSync(filePath)) issues.push(`Incomplete better-sqlite3 package, missing: ${filePath}`)
+  }
+
+  const obsoleteNativePath = path.join(virtualModuleRoot, 'lib', 'better_sqlite3.node')
+  if (fs.existsSync(obsoleteNativePath)) {
+    issues.push(`Conflicting obsolete native binding layout found: ${obsoleteNativePath}`)
+  }
+
+  if (issues.length) {
+    throw new Error(`Packaged native module integrity check failed:\n${issues.join('\n')}\nPlease close Bailongma and reinstall it with the official installer.`)
+  }
+}
+
 async function bootstrapBackend(port) {
   process.env.BAILONGMA_USER_DIR ||= USER_DIR
   process.env.BAILONGMA_RESOURCES_DIR ||= RESOURCE_ROOT
   process.env.BAILONGMA_PORT = String(port)
+  validatePackagedNativeModules()
   await import(pathToFileURL(BACKEND_ENTRY).href)
 }
 
@@ -367,13 +550,24 @@ if (!gotLock) {
   process.exit(0)
 }
 
-async function findFreePort(preferred = 3721) {
+function isLanAccessConfigured() {
+  if (/^(1|true|yes|on)$/i.test(String(process.env.BAILONGMA_ALLOW_LAN || '').trim())) return true
+  const userDir = process.env.BAILONGMA_USER_DIR?.trim() || USER_DIR
+  try {
+    const stored = JSON.parse(fs.readFileSync(path.join(userDir, 'config.json'), 'utf8'))
+    return stored?.network?.allowLanAccess === true
+  } catch {
+    return false
+  }
+}
+
+async function findFreePort(preferred = 3721, host = '127.0.0.1') {
   for (const port of [preferred, 0]) {
     try {
       const actual = await new Promise((resolve, reject) => {
         const server = net.createServer()
         server.once('error', reject)
-        server.listen(port, '127.0.0.1', () => {
+        server.listen(port, host, () => {
           const address = server.address()
           server.close(() => resolve(address.port))
         })
@@ -386,7 +580,7 @@ async function findFreePort(preferred = 3721) {
 
 function waitForBackend(port, timeoutMs = 30000) {
   const startedAt = Date.now()
-  const url = `http://127.0.0.1:${port}/activation-status`
+  const url = backendUrl(port, '/activation-status')
   let lastProbe = 'no probe completed'
 
   return new Promise((resolve, reject) => {
@@ -396,7 +590,9 @@ function waitForBackend(port, timeoutMs = 30000) {
         return
       }
 
-      const req = http.get(url, res => {
+      const client = isTlsBackend() ? https : http
+      const options = isTlsBackend() ? { rejectUnauthorized: false } : undefined
+      const req = client.get(url, options, res => {
         res.resume()
         lastProbe = `HTTP ${res.statusCode || 'unknown'} from ${url}`
         resolve()
@@ -416,30 +612,40 @@ function waitForBackend(port, timeoutMs = 30000) {
   })
 }
 
-async function loadStartupPage() {
-  if (!mainWindow || mainWindow.isDestroyed()) return
+async function loadStartupPage(targetWindow = mainWindow) {
+  if (!targetWindow || targetWindow.isDestroyed()) return
   emitStartupProgress({ id: 'window', status: 'running', message: '正在打开桌面窗口' })
-  await mainWindow.loadFile(STARTUP_PAGE)
+  await targetWindow.loadFile(STARTUP_PAGE, { query: { lang: getNativeUiLanguage() } })
   emitStartupProgress({ id: 'window', status: 'done', message: '桌面窗口已打开' })
 }
 
-async function loadMainApp() {
-  if (!mainWindow || mainWindow.isDestroyed()) return
+async function loadMainApp(targetWindow = mainWindow) {
+  if (!targetWindow || targetWindow.isDestroyed()) return
   if (!backendPort) throw new Error('Backend port is not ready')
   emitStartupProgress({ id: 'interface', status: 'running', message: '正在进入界面' })
-  await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`)
+  await targetWindow.loadURL(backendUrl(backendPort, '/'))
   emitStartupProgress({ id: 'interface', status: 'done', completed: true, message: '启动完成' })
 }
 
-async function createWindow({ loadStartup = true } = {}) {
-  mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 840,
-    minWidth: 900,
-    minHeight: 600,
+async function createWindow({
+  loadStartup = true,
+  show = true,
+  assignAsMain = true,
+  bounds = null,
+  beforeLoad = null,
+} = {}) {
+  const window = new BrowserWindow({
+    ...(bounds || { width: 1280, height: 840 }),
+    minWidth: 320,
+    minHeight: 480,
+    show,
     backgroundColor: '#0b0b0e',
     title: 'Bailongma',
     icon: getAppIconPath(),
+    ...(IS_WIN ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: windowsTitleBarOverlay(),
+    } : {}),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -455,39 +661,49 @@ async function createWindow({ loadStartup = true } = {}) {
   })
 
   // 授予麦克风权限（语音输入需要）
-  mainWindow.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
+  if (assignAsMain) mainWindow = window
+  if (typeof beforeLoad === 'function') beforeLoad(window)
+
+  window.webContents.session.setPermissionRequestHandler((webContents, permission, callback) => {
     if (permission === 'media') return callback(true)
     callback(false)
   })
-  mainWindow.webContents.session.setPermissionCheckHandler((webContents, permission) => {
+  window.webContents.session.setPermissionCheckHandler((webContents, permission) => {
     if (permission === 'media') return true
     return false
   })
 
   // 窗口级快捷键（不用 globalShortcut，避免劫持其他应用的 F11/Ctrl+R 等）
-  //   F12      → 切换 DevTools
+  //   F12      → 切换主界面 DevTools
   //   F11      → 切换全屏
   //   Ctrl+R   → reload（仅 dev）
-  mainWindow.webContents.on('before-input-event', (event, input) => {
+  window.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return
     if (input.key === 'F12') {
-      mainWindow.webContents.toggleDevTools()
+      window.webContents.toggleDevTools()
       event.preventDefault()
       return
     }
     if (input.key === 'F11') {
-      mainWindow.setFullScreen(!mainWindow.isFullScreen())
+      window.setFullScreen(!window.isFullScreen())
       event.preventDefault()
       return
     }
     if (IS_DEV && (input.control || input.meta) && input.key.toLowerCase() === 'r') {
-      mainWindow.webContents.reload()
+      window.webContents.reload()
       event.preventDefault()
       return
     }
   })
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  const sendFullScreenState = (fullscreen) => {
+    if (window.isDestroyed() || window.webContents.isDestroyed()) return
+    window.webContents.send('window:fullscreen-changed', Boolean(fullscreen))
+  }
+  window.on('enter-full-screen', () => sendFullScreenState(true))
+  window.on('leave-full-screen', () => sendFullScreenState(false))
+
+  window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       shell.openExternal(url)
       return { action: 'deny' }
@@ -495,22 +711,81 @@ async function createWindow({ loadStartup = true } = {}) {
     return { action: 'allow' }
   })
 
-  if (loadStartup) {
-    await loadStartupPage()
-  } else if (backendPort) {
-    await loadMainApp()
+  try {
+    if (loadStartup) {
+      await loadStartupPage(window)
+    } else if (backendPort) {
+      await loadMainApp(window)
+    }
+  } catch (err) {
+    if (window === mainWindow) mainWindow = null
+    if (!window.isDestroyed()) window.destroy()
+    throw err
   }
   // Windows/Linux 关闭主窗口时最小化到托盘；macOS 允许销毁窗口，Dock/托盘可重建。
-  mainWindow.on('close', (e) => {
-    if (!app.isQuiting && !IS_MAC) {
+  window.on('close', (e) => {
+    if (window === mainWindow && !app.isQuiting && !IS_MAC) {
       e.preventDefault()
-      mainWindow.hide()
+      window.hide()
     }
   })
 
-  mainWindow.on('closed', () => {
-    mainWindow = null
+  window.on('closed', () => {
+    if (window === mainWindow) {
+      mainWindow = null
+    }
   })
+
+  return window
+}
+
+async function replaceStartupWithMainApp() {
+  const startupWindow = mainWindow
+  const hasStartupWindow = startupWindow && !startupWindow.isDestroyed()
+  const bounds = hasStartupWindow ? startupWindow.getBounds() : null
+  const wasMaximized = Boolean(hasStartupWindow && startupWindow.isMaximized())
+  const wasFullScreen = Boolean(hasStartupWindow && startupWindow.isFullScreen())
+  let readyWindow = null
+
+  try {
+    // Keep the startup renderer visible while the main renderer navigates and
+    // paints off-screen. This prevents Chromium from exposing a partial white
+    // surface during the file:// -> http:// renderer swap on Windows.
+    // Register only this exact renderer as the pending successor before its
+    // main-app page loads. The page initializes browser-embed state during
+    // did-finish-load, while the visible startup window remains mainWindow.
+    // Unrelated windows remain rejected by the sender guard.
+    readyWindow = await createWindow({
+      loadStartup: false,
+      show: false,
+      assignAsMain: false,
+      bounds,
+      beforeLoad: window => {
+        browserEmbedSenderGuard.trustReplacement(window)
+        window.once('closed', () => browserEmbedSenderGuard.revokeReplacement(window))
+      },
+    })
+    await readyWindow.webContents.executeJavaScript(
+      'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+      true,
+    )
+
+    const shouldShow = !hasStartupWindow || startupWindow.isVisible()
+    mainWindow = readyWindow
+    browserEmbedSenderGuard.revokeReplacement(readyWindow)
+    if (wasFullScreen) readyWindow.setFullScreen(true)
+    else if (wasMaximized) readyWindow.maximize()
+    if (shouldShow) {
+      readyWindow.show()
+      readyWindow.focus()
+    }
+
+    if (hasStartupWindow && !startupWindow.isDestroyed()) startupWindow.destroy()
+  } catch (err) {
+    if (readyWindow) browserEmbedSenderGuard.revokeReplacement(readyWindow)
+    if (readyWindow && !readyWindow.isDestroyed()) readyWindow.destroy()
+    throw err
+  }
 }
 
 async function showMainWindow() {
@@ -523,19 +798,25 @@ async function showMainWindow() {
 }
 
 function setupTray() {
-  const trayImage = nativeImage.createFromPath(getAppIconPath({ trayIcon: true }))
-  if (IS_MAC) trayImage.setTemplateImage(true)
+  const trayImage = createTrayImage()
   tray = new Tray(trayImage)
   tray.setToolTip('Bailongma')
 
+  refreshTrayContextMenu()
+  tray.on('double-click', () => { showMainWindow().catch(() => {}) })
+  if (IS_MAC) tray.on('click', () => { showMainWindow().catch(() => {}) })
+}
+
+function refreshTrayContextMenu() {
+  if (!tray || tray.isDestroyed()) return
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: '显示主界面',
+      label: nativeUiText('showMain'),
       click: () => { showMainWindow().catch(() => {}) },
     },
     { type: 'separator' },
     {
-      label: '退出',
+      label: nativeUiText('quit'),
       click: () => {
         app.isQuiting = true
         app.quit()
@@ -544,8 +825,6 @@ function setupTray() {
   ])
 
   tray.setContextMenu(contextMenu)
-  tray.on('double-click', () => { showMainWindow().catch(() => {}) })
-  if (IS_MAC) tray.on('click', () => { showMainWindow().catch(() => {}) })
 }
 
 function createFocusBannerWindow({ task = '', current_step = '', tasks = [] } = {}) {
@@ -587,12 +866,12 @@ function createFocusBannerWindow({ task = '', current_step = '', tasks = [] } = 
     return false
   })
 
-  focusBannerWindow.loadFile(path.join(RESOURCE_ROOT, 'focus-banner.html'))
+  focusBannerWindow.loadURL(backendUrl(backendPort, `/focus-banner.html?lang=${encodeURIComponent(getNativeUiLanguage())}`))
 
   focusBannerWindow.webContents.once('did-finish-load', () => {
     if (!focusBannerWindow || focusBannerWindow.isDestroyed()) return
     // 先发端口配置，让语音识别结果能发回后端
-    focusBannerWindow.webContents.send('focus-banner:config', { port: backendPort })
+    focusBannerWindow.webContents.send('focus-banner:config', { port: backendPort, secure: isTlsBackend() })
     focusBannerWindow.webContents.send('focus-banner:update', { task, current_step, tasks })
     autoResizeBannerWindow()
   })
@@ -993,7 +1272,7 @@ function createTerminalStreamWindow(payload = {}) {
   const { title = 'Bailongma Terminal Stream', stream_id = 'default' } = payload
   const cleanTitle = String(title || 'Bailongma Terminal Stream').slice(0, 120)
   const streamId = normalizeTerminalStreamId(stream_id)
-  const url = `http://127.0.0.1:${backendPort}/terminal-stream?stream_id=${encodeURIComponent(streamId)}`
+  const url = backendUrl(backendPort, `/terminal-stream?stream_id=${encodeURIComponent(streamId)}`)
   const focusWindow = payload.focus !== false
 
   if (terminalStreamWindow && !terminalStreamWindow.isDestroyed()) {
@@ -1115,7 +1394,7 @@ function createVoiceOrbWindow() {
     },
   })
   // 复用 brain-ui 的静态路由(/src/ui/brain-ui/*),voice-orb.html 的 import './voice-core.js' 才能解析
-  voiceOrbWindow.loadURL(`http://127.0.0.1:${backendPort}/src/ui/brain-ui/voice-orb.html`)
+  voiceOrbWindow.loadURL(backendUrl(backendPort, '/src/ui/brain-ui/voice-orb.html'))
   voiceOrbWindow.on('closed', () => { voiceOrbWindow = null })
 }
 
@@ -1157,8 +1436,18 @@ function setupAutoUpdater() {
     sendUpdaterStatus({ stage: 'portable', portable: true })
     return
   }
+  if (!IS_DEV && !hasPackagedUpdaterConfig()) {
+    console.log('[updater] skipped: packaged update configuration is unavailable')
+    sendUpdaterStatus({ stage: 'unavailable', reason: 'missing-config' })
+    return
+  }
 
   autoUpdater.autoDownload = false
+  // Marks updater traffic so the update gateway can issue short-lived OSS URLs.
+  // This is an application marker, not a user credential.
+  autoUpdater.requestHeaders = {
+    'X-Bailongma-Updater': 'BailongmaUpdater/2',
+  }
   // Avoid applying an already downloaded update while Windows is shutting down.
   // The renderer still installs explicitly through updater:quit-and-install.
   autoUpdater.autoInstallOnAppQuit = false
@@ -1209,7 +1498,30 @@ function setupAutoUpdater() {
 }
 
 ipcMain.handle('app:get-version', () => app.getVersion())
+ipcMain.handle('voice:open-microphone-settings', async (event) => {
+  browserEmbedSenderGuard.requireTrustedSender(event)
+  // 固定系统设置地址，不接受渲染进程传入任意 URL。
+  const url = process.platform === 'darwin'
+    ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
+    : process.platform === 'win32' ? 'ms-settings:privacy-microphone' : null
+  if (!url) return { opened: false }
+  await shell.openExternal(url)
+  return { opened: true }
+})
+ipcMain.handle('ui:set-language', (_event, locale) => ({ locale: setNativeUiLanguage(locale) }))
 ipcMain.handle('startup:get-progress', () => cloneStartupProgressState())
+ipcMain.handle('window:is-full-screen', (event) => {
+  const targetWindow = BrowserWindow.fromWebContents(event.sender)
+  return Boolean(targetWindow && !targetWindow.isDestroyed() && targetWindow.isFullScreen())
+})
+ipcMain.handle('window:set-title-bar-theme', (event, theme) => {
+  if (!IS_WIN) return false
+  const targetWindow = BrowserWindow.fromWebContents(event.sender)
+  if (!targetWindow || targetWindow.isDestroyed()) return false
+  const normalizedTheme = typeof theme === 'string' ? theme.trim().toLowerCase() : 'midnight'
+  targetWindow.setTitleBarOverlay(windowsTitleBarOverlay(normalizedTheme))
+  return true
+})
 
 ipcMain.handle('system-screenshot:get-latest', async (_event, options = {}) => {
   const maxAgeMs = Number(options?.maxAgeMs || 15 * 60 * 1000)
@@ -1266,6 +1578,10 @@ ipcMain.handle('updater:check-for-updates', async () => {
     sendUpdaterStatus({ stage: 'dev' })
     return { ok: false, skipped: true, reason: 'dev' }
   }
+  if (!hasPackagedUpdaterConfig()) {
+    sendUpdaterStatus({ stage: 'unavailable', reason: 'missing-config' })
+    return { ok: false, skipped: true, reason: 'missing-config' }
+  }
   try {
     sendUpdaterStatus({ stage: 'checking' })
     const result = await autoUpdater.checkForUpdates()
@@ -1314,8 +1630,33 @@ app.on('window-all-closed', () => {
   // 只有托盘菜单「退出」才真正退出
 })
 
-app.on('before-quit', () => {
+let browserShutdownBeforeQuit = null
+let browserShutdownComplete = false
+app.on('before-quit', (event) => {
   app.isQuiting = true
+  if (browserShutdownComplete) {
+    return
+  }
+  const shutdowns = [
+    globalThis.shutdownBailongmaMcpClients,
+  ].filter(shutdown => typeof shutdown === 'function')
+  if (shutdowns.length === 0) {
+    browserShutdownComplete = true
+    return
+  }
+  event.preventDefault()
+  if (browserShutdownBeforeQuit) return
+  // The backend runs in this process. Wait for MCP/Chrome cleanup, with a hard
+  // upper bound so a broken browser connection cannot trap the quit loop.
+  let browserShutdownTimer
+  browserShutdownBeforeQuit = Promise.race([
+    Promise.allSettled(shutdowns.map(shutdown => Promise.resolve().then(() => shutdown()))),
+    new Promise(resolve => { browserShutdownTimer = setTimeout(resolve, 45_000) }),
+  ]).finally(() => {
+    clearTimeout(browserShutdownTimer)
+    browserShutdownComplete = true
+    app.quit() // second before-quit observes browserShutdownComplete and proceeds
+  })
 })
 
 app.whenReady().then(async () => {
@@ -1324,7 +1665,10 @@ app.whenReady().then(async () => {
 
   try {
     emitStartupProgress({ id: 'port', status: 'running', message: '正在准备本地端口' })
-    backendPort = await findFreePort(3721)
+    backendPort = await findFreePort(
+      3721,
+      isLanAccessConfigured() ? '0.0.0.0' : '127.0.0.1',
+    )
     emitStartupProgress({ id: 'port', status: 'done', detail: `本地端口 ${backendPort} 已准备` })
 
     emitStartupProgress({ id: 'core', status: 'running', message: '正在启动本地核心' })
@@ -1343,7 +1687,7 @@ app.whenReady().then(async () => {
   }
 
   try {
-    await loadMainApp()
+    await replaceStartupWithMainApp()
   } catch (err) {
     console.error('[main] Failed to load Bailongma UI', err?.stack || err?.message || err)
     emitStartupProgress({ id: 'interface', status: 'error', error: true, message: `进入界面失败: ${err.message}` })

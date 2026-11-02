@@ -41,9 +41,11 @@ export const paths = {
   binDir:    ensureDir(path.join(USER_DIR, 'data', 'bin')),
   configFile: path.join(USER_DIR, 'config.json'),
   llmConfigDir: ensureDir(path.join(USER_DIR, 'llm')),
+  voiceConfigDir: ensureDir(path.join(USER_DIR, 'voice')),
   // seedance（AI 视频生成）单独成文件，与主 config.json 物理隔离，
   // 避免被 activate() 等“全量覆盖写 config.json”的操作误删。
   seedanceConfigFile: path.join(USER_DIR, 'seedance.json'),
+  mcpServersFile: path.join(USER_DIR, 'mcp-servers.json'),
   apiCapabilitySlotsFile: path.join(USER_DIR, 'api-capability-slots.json'),
   apiCapabilitySecretsFile: path.join(USER_DIR, 'data', 'api-capability-secrets.json'),
   apiCapabilitySecretKeyFile: path.join(USER_DIR, 'data', '.api-capability-secret.key'),
@@ -52,6 +54,9 @@ export const paths = {
   sandboxMusicDir:    ensureDir(path.join(USER_DIR, 'sandbox', 'music')),
   sandboxNotesDir:    ensureDir(path.join(USER_DIR, 'sandbox', 'notes')),
   sandboxDownloadsDir:ensureDir(path.join(USER_DIR, 'sandbox', 'downloads')),
+  // 用户拖进聊天窗口的原始资源。放在 sandbox 内，让开启文件沙箱时 Agent
+  // 仍能在用户给出后续指令后读取；聊天历史通过 /media/chat/<hash> 展示。
+  sandboxChatUploadsDir: ensureDir(path.join(USER_DIR, 'sandbox', 'chat-uploads')),
   sandboxAudioDir:    ensureDir(path.join(USER_DIR, 'sandbox', 'audio')),
   sandboxArticlesDir: ensureDir(path.join(USER_DIR, 'sandbox', 'articles')),
   sandboxLyricsDir:   ensureDir(path.join(USER_DIR, 'sandbox', 'lyrics')),

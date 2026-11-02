@@ -3,19 +3,22 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { upsertPrefetchTask, removePrefetchTask, listPrefetchTasks, setConfig as dbSetConfig, getRecentActionLogs } from '../db.js'
-import { emitEvent, setStickyEvent } from '../events.js'
+import { emitEvent, setStickyEvent } from '../runtime/events.js'
 import { getTerminalStreamSnapshot, recordTerminalStreamEvent } from '../terminal-stream.js'
 import { streamToolFileWriteExecutionPreview } from '../write-file-preview.js'
+import { stringifyJsonForTransport } from '../runtime/json-unicode.js'
 import { setCustomInterval as setTickerInterval, getStatus as getTickerStatus } from '../ticker.js'
 import { setHotspotPanelState, getHotspotPanelState } from '../hotspots.js'
 import { setWorldcupPanelState, getWorldcupPanelState } from '../worldcup.js'
+import { setTyphoonPanelState, getTyphoonPanelState } from '../typhoon.js'
 import { setPersonCardPanelState, getPersonCardPanelState, getPersonCard } from '../person-cards.js'
-import { setDocPanelState, getDocPanelState } from '../docs.js'
+import { setKnowledgePanelState, getKnowledgePanelState } from '../knowledge/panel-state.js'
+import { DOC_TOPICS, setDocPanelState, getDocPanelState } from '../docs.js'
 import { setUserLocation } from '../weather.js'
 import { getAgentById, isDelegationAllowed } from '../agents/registry.js'
 import { installTool, uninstallTool, listInstalledTools, isInstalledTool, executeInstalledTool, getInstalledToolSchema } from './marketplace/index.js'
 import { execManageToolFactory } from './tool-factory.js'
-import { TOOL_SCHEMAS } from './schemas.js'
+import { TOOL_SCHEMAS, getToolSchema } from './schemas.js'
 import { TOOL_GROUPS } from '../memory/tool-router.js'
 import { findCapabilitiesByQuery } from './capability-registry.js'
 import { throwIfAborted } from './abort-utils.js'
@@ -26,18 +29,33 @@ import { sceneStore } from '../scene/scene-store.js'
 import { sceneClientCount } from '../scene/scene-server.js'
 import { evaluateToolPolicy } from './tool-policy.js'
 import { inferToolStatus, writeToolAuditLog } from './tool-audit.js'
-import { execDeleteFile, execListDir, execMakeDir, execReadFile, execWriteFile } from './tools/filesystem.js'
-import { execBackgroundCommand, execCommand, execDownloadFile, execKillProcess, execListProcesses, execQuickCommand, execTaskCommand } from './tools/shell.js'
+import { execDeleteFile, execEditFile, execListDir, execMakeDir, execReadFile, execWriteFile } from './tools/filesystem.js'
+import { execBackgroundCommand, execCommand, execDownloadFile, execKillProcess, execListProcesses, execQuickCommand, execRunCommand, execTaskCommand } from './tools/shell.js'
 import { execInstallSoftware, listSoftwareInstallJobs } from './tools/software-install.js'
-import { execBrowserRead, execFetchUrl, execWebSearch } from './tools/web.js'
 import { execDowngradeMemory, execMergeMemories, execProbeMemory, execRecallMemory, execSearchMemory, execSkipConsolidation, execSkipRecognition, execUpsertMemory } from './tools/memory.js'
+import { execImportKnowledge, execInspectKnowledgeSource, execManageKnowledgeRegion, execSearchKnowledge } from './tools/knowledge.js'
 import { execManageReminder } from './tools/reminders.js'
 import { execGenerateImage, execGenerateLyrics, execGenerateMusic, execMediaMode, execMusic, execSpeak } from './tools/media.js'
 import { execAnalyzeImage, execManageApiCapability, execRunApiCapability } from './tools/api-capability.js'
 import { execManageRule } from './tools/rules.js'
+import { execManageInformationSubscription } from './tools/information-subscriptions.js'
+import { execBrowserSetDisplayMode } from './tools/browser-display.js'
+import { execBrowserDownloadManage } from './tools/browser-downloads.js'
+import { execStartBrowserDownloadTask } from './tools/browser-download-task.js'
+import { execBrowserClearData } from './tools/browser-data.js'
+import { execSystemBrowserOpen } from './tools/system-browser.js'
+import { execSystemMusic } from './tools/macos-music.js'
+import { isExplicitAgentBrowserDataDeletionRequest } from '../mcp/browser-data-intent.js'
 import { runWorkReview } from '../review/reviewer.js'
 import { CAPABILITY_DEMO_INTRO, runCapabilityDemo } from '../capability-demo.js'
 import { deliverMessage } from '../runtime/delivery.js'
+import {
+  executeMcpTool,
+  getMcpToolSchema,
+  isMcpTool,
+  listMcpTools,
+  searchMcpTools,
+} from '../mcp/client-manager.js'
 export { calculateNextDueAt } from './tools/reminders.js'
 export { autoSpeakForVoiceReply } from './tools/media.js'
 export { detectOpenFollowupQuestion } from '../runtime/delivery.js'
@@ -229,12 +247,16 @@ async function executeToolUnchecked(name, args, context = {}) {
         return await execListDir(args, context)
       case 'write_file':
         return await execWriteFile(args, context)
+      case 'edit_file':
+        return await execEditFile(args, context)
       case 'delete_file':
         return await execDeleteFile(args, context)
       case 'make_dir':
         return await execMakeDir(args, context)
       case 'install_software':
         return await execInstallSoftware(args, context)
+      case 'run_command':
+        return await execShellToolAndMaybeCloseWritePreview(execRunCommand, args, context)
       case 'exec_command':
         return await execShellToolAndMaybeCloseWritePreview(execCommand, args, context)
       case 'exec_quick_command':
@@ -249,12 +271,6 @@ async function executeToolUnchecked(name, args, context = {}) {
         return await execKillProcess(args)
       case 'list_processes':
         return await execListProcessesWithSoftwareJobs(args)
-      case 'web_search':
-        return await execWebSearch(args, context)
-      case 'fetch_url':
-        return await execFetchUrl(args, context)
-      case 'browser_read':
-        return await execBrowserRead(args, context)
       case 'search_memory':
         return await execSearchMemory(args)
       case 'probe_memory':
@@ -269,8 +285,16 @@ async function executeToolUnchecked(name, args, context = {}) {
         return await execDowngradeMemory(args)
       case 'skip_consolidation':
         return await execSkipConsolidation(args)
+      case 'manage_knowledge_region':
+        return await execManageKnowledgeRegion(args)
+      case 'import_knowledge':
+        return await execImportKnowledge(args)
+      case 'search_knowledge':
+        return await execSearchKnowledge(args)
+      case 'inspect_knowledge_source':
+        return await execInspectKnowledgeSource(args)
       case 'speak':
-        return await execSpeak(args)
+        return await execSpeak(args, context)
       case 'generate_lyrics':
         return await execGenerateLyrics(args)
       case 'generate_music':
@@ -292,11 +316,22 @@ async function executeToolUnchecked(name, args, context = {}) {
         return execHotspotMode(args)
       case 'worldcup_mode':
         return execWorldcupMode(args)
+      case 'typhoon_mode':
+        return execTyphoonMode(args)
       case 'open_doc_panel':
         return execOpenDocPanel(args)
       case 'person_card_mode':
         return execPersonCardMode(args)
+      case 'knowledge_cortex_mode':
+        return execKnowledgeCortexMode(args)
       case 'music':
+        if (process.platform === 'darwin') {
+          return JSON.stringify({
+            ok: false,
+            tool: 'music',
+            error: 'Bailongma local music is unavailable on macOS; use system_music for Music.app',
+          })
+        }
         // 注意：放歌/搜索等耗时工具的"在找…"即时回应已统一在 llm.js 工具循环（ackSent）里发，
         // 覆盖所有耗时工具且保证一个 turn 只应一声，这里不再单独发，避免重复两条。
         return await execMusic(args)
@@ -307,8 +342,22 @@ async function executeToolUnchecked(name, args, context = {}) {
         return execManagePrefetchTask(args)
       case 'manage_rule':
         return execManageRule(args)
+      case 'manage_information_subscription':
+        return execManageInformationSubscription(args, context)
       case 'ui_set':
         return execUISet(args)
+      case 'browser_set_display_mode':
+        return execBrowserSetDisplayMode(args, context)
+      case 'start_browser_download_task':
+        return await execStartBrowserDownloadTask(args, context)
+      case 'browser_download_manage':
+        return await execBrowserDownloadManage(args, context)
+      case 'browser_clear_data':
+        return await execBrowserClearData(args, context)
+      case 'system_browser_open':
+        return await execSystemBrowserOpen(args, context)
+      case 'system_music':
+        return await execSystemMusic(args, context)
       case 'capability_demo':
         return execCapabilityDemo(args, context)
       case 'focus_banner':
@@ -355,7 +404,7 @@ async function executeToolUnchecked(name, args, context = {}) {
       case 'manage_api_capability':
         return execManageApiCapability(args)
       case 'find_tool':
-        return execFindTool(args)
+        return execFindTool(args, context)
       case 'connect_wechat':
         return execConnectWechat()
       case 'connect_feishu':
@@ -369,6 +418,7 @@ async function executeToolUnchecked(name, args, context = {}) {
           if (previewed) streamToolFileWriteExecutionPreview(name, args, inferFileWritePreviewOutcome(result))
           return result
         }
+        if (isMcpTool(name)) return await executeMcpTool(name, args, context)
         return `错误：未知工具 "${name}"`
     }
   } catch (err) {
@@ -385,6 +435,7 @@ export async function executeTool(name, args, context = {}) {
   if (!policy.allowed) {
     const result = toolJson({
       ok: false,
+      code: 'PERMISSION_DENIED',
       tool: name,
       error: 'permission denied',
       policy: {
@@ -436,7 +487,7 @@ async function execExpress({ target_id, content, channel = 'AUTO', format = 'tex
     if (context.target_name || context.target_display_name) {
       speakArgs.target_person = context.target_name || context.target_display_name
     }
-    return await execSpeak(speakArgs)
+    return await execSpeak(speakArgs, context)
   }
   // 默认：文字表达
   return await execSendMessage({ target_id, content, channel }, context)
@@ -506,9 +557,10 @@ function execListTools() {
     .filter(([name]) => name !== 'express')
     .map(([name, s]) => ({ name, description: s.function.description, source: 'builtin' }))
   const installed = listInstalledTools()
-  const all = [...builtins, ...installed]
+  const mcp = listMcpTools()
+  const all = [...builtins, ...installed, ...mcp]
   const lines = all.map(t => `[${t.source}] ${t.name}: ${t.description}`)
-  return `共 ${all.length} 个工具（${builtins.length} 内置 + ${installed.length} 已安装）：\n\n${lines.join('\n')}`
+  return `共 ${all.length} 个工具（${builtins.length} 内置 + ${installed.length} 已安装 + ${mcp.length} MCP）：\n\n${lines.join('\n')}`
 }
 
 // find_tool：按意图搜全量工具目录，返回命中的工具并标注 loaded（由 llm.js 工具循环把它们的 schema
@@ -516,7 +568,7 @@ function execListTools() {
 //   ① 中文意图——复用 tool-router 的 TOOL_GROUPS 触发词（和按轮注入同一数据源，零漂移）；
 //   ② 英文字面——query 词命中工具 name / description。
 // 已安装的扩展工具也一并参与英文字面匹配。
-function execFindTool({ query } = {}) {
+function execFindTool({ query } = {}, context = {}) {
   const q = String(query || '').toLowerCase().trim()
   if (!q) return toolJson({ ok: false, tool: 'find_tool', error: 'query 不能为空：用一句话描述你需要做什么。' })
   const terms = q.split(/[\s,，、。.；;]+/).map(t => t.trim()).filter(Boolean)
@@ -542,10 +594,18 @@ function execFindTool({ query } = {}) {
       .filter(([name]) => name !== 'express')
       .map(([name, s]) => ({ name, description: s.function?.description || '' })),
     ...listInstalledTools().map(t => ({ name: t.name, description: t.description || '' })),
+    ...listMcpTools().map(t => ({
+      name: t.name,
+      description: `${t.serverName || t.serverId} ${t.remoteName || ''} ${t.description || ''}`,
+    })),
   ]
   for (const { name, description } of catalog) {
     const hay = `${name} ${description}`.toLowerCase()
     if (terms.some(t => t.length >= 2 && hay.includes(t))) matched.add(name)
+  }
+  for (const tool of searchMcpTools(q)) matched.add(tool.name)
+  if (!isExplicitAgentBrowserDataDeletionRequest(context.currentUserMessage || '')) {
+    matched.delete('browser_clear_data')
   }
 
   // 能力工作流摘要：命中的能力把 context 压成一句话回给 Agent（自感知按需激活的「怎么用」半）。
@@ -559,22 +619,59 @@ function execFindTool({ query } = {}) {
   // 不把已是 CORE 的工具当"新发现"返回（模型本来就有），减少噪声。
   const ALWAYS_PRESENT = new Set(['find_tool', 'recall_memory', 'ui_set'])
   const found = [...matched].filter(name => !ALWAYS_PRESENT.has(name))
+  // Exact public tool names are the strongest possible discovery signal. Put
+  // them first without dropping broader semantic matches. This prevents a
+  // query such as "browser_close 关闭浏览器" from burying browser_close behind a
+  // long group of generic browser tools.
+  const exactNames = found.filter(name => terms.includes(String(name).toLowerCase()))
+  // Keep display-mode selection first for browser discovery because it is a
+  // mandatory precondition for navigation/page interaction. Do not truncate
+  // the remaining matches: find_tool promises that every reachable match it
+  // reports can be loaded into the next provider request.
+  const browserCapabilityMatched = capHits.some(cap => cap.id === 'interactive-browser')
+  const remainingFound = found.filter(name => !exactNames.includes(name))
+  const displayFirst = browserCapabilityMatched
+    && exactNames.length === 0
+    && remainingFound.includes('browser_set_display_mode')
+  const prioritizedFound = [
+    ...exactNames,
+    ...(displayFirst ? ['browser_set_display_mode'] : []),
+    ...remainingFound.filter(name => !displayFirst || name !== 'browser_set_display_mode'),
+  ]
 
-  if (found.length === 0) {
+  if (prioritizedFound.length === 0) {
     return toolJson({
       ok: true, tool: 'find_tool', query, loaded: [], matches: [],
       capabilities,
-      note: '没找到匹配的工具。换个说法再试，或直接告诉用户这件事现在做不了。可调 list_tools 看全部工具。',
+      retryable: true,
+      retry_strategies: ['exact_tool_name', 'action_and_object', 'chinese_english_synonyms', 'broader_capability_category'],
+      note: '本次查询没有找到匹配工具，但不代表能力不存在。请换用未试过的查询策略继续调用 find_tool；同一轮最多尝试 4 个不同查询。',
     })
   }
 
+  // A discovery result is a promise that the next provider request will
+  // actually include the listed schema.  Filter unreachable catalog names
+  // here instead of silently dropping them later in getToolSchemas.
+  const unavailable = prioritizedFound.filter(name => !getToolSchema(name))
+  const loadable = prioritizedFound.filter(name => getToolSchema(name))
   const describe = (name) => {
-    const s = TOOL_SCHEMAS[name] || getInstalledToolSchema(name)
+    const s = getToolSchema(name)
     const desc = s?.function?.description || ''
     const req = s?.function?.parameters?.required || []
     return { name, description: desc.slice(0, 200), required_params: req }
   }
-  const matches = found.slice(0, 8).map(describe)
+  const matches = loadable.map(describe)
+
+  if (matches.length === 0) {
+    return toolJson({
+      ok: false,
+      tool: 'find_tool',
+      query,
+      loaded: [],
+      unavailable,
+      error: '找到相关工具名称，但当前没有可调用的 schema。对应 MCP/扩展可能尚未连接或加载失败。',
+    })
+  }
 
   return toolJson({
     ok: true,
@@ -582,8 +679,10 @@ function execFindTool({ query } = {}) {
     query,
     loaded: matches.map(m => m.name),
     matches,
+    unavailable,
     capabilities,
     note: '这些工具已为本轮装载——现在直接调用你需要的那个即可，不必再 find_tool。' +
+      (unavailable.length ? ` 未装载的工具：${unavailable.join(', ')}。它们当前没有可调用 schema。` : '') +
       (capabilities.length ? '相关能力的工作流见 capabilities 字段，按它行动。' : ''),
   })
 }
@@ -655,6 +754,7 @@ function execCapabilityDemo(args = {}, context = {}) {
     channel: context.currentChannel || 'TUI',
     speak: true,
     message: true,
+    clientId: context.replyClientId || '',
   })
   emitEvent('action', {
     tool: 'capability_demo',
@@ -667,6 +767,7 @@ function execCapabilityDemo(args = {}, context = {}) {
     started: true,
     delivered: true,
     message_sent: true,
+    terminal_delivery: true,
     spoken: true,
     spoken_text: spokenText,
     intro_text: CAPABILITY_DEMO_INTRO,
@@ -736,10 +837,29 @@ function execWorldcupMode(args = {}) {
   return JSON.stringify({ ok: true, tool: 'worldcup_mode', state })
 }
 
+function execTyphoonMode(args = {}) {
+  const action = String(args.action || 'status').trim().toLowerCase()
+  if (!['show', 'open', 'hide', 'close', 'toggle', 'status'].includes(action)) {
+    return JSON.stringify({ ok: false, tool: 'typhoon_mode', error: 'unsupported action' })
+  }
+  let nextActive = null
+  if (action === 'show' || action === 'open') nextActive = true
+  if (action === 'hide' || action === 'close') nextActive = false
+  if (action === 'toggle') nextActive = !getTyphoonPanelState().active
+  const state = typeof nextActive === 'boolean'
+    ? setTyphoonPanelState({ active: nextActive, source: 'agent_tool' })
+    : getTyphoonPanelState()
+  if (typeof nextActive === 'boolean') {
+    emitEvent('typhoon_mode', { action: state.active ? 'show' : 'hide', active: state.active, reason: typeof args.reason === 'string' ? args.reason : '' })
+    emitEvent('action', { tool: 'typhoon_mode', summary: state.active ? '打开台风监测面板' : '关闭台风监测面板', detail: args.reason || '' })
+  }
+  return JSON.stringify({ ok: true, tool: 'typhoon_mode', state })
+}
+
 function execOpenDocPanel(args = {}) {
   const action = String(args.action || 'open').trim().toLowerCase()
   const nextActive = action !== 'close'
-  const validTopics = ['voice_asr', 'voice_tts', 'voice_config']
+  const validTopics = Object.keys(DOC_TOPICS)
 
   // 打开时 topic 必填；关闭时 topic 可省略（沿用当前面板已有的 topicId）
   let topic = args.topic ? String(args.topic).trim() : null
@@ -749,6 +869,7 @@ function execOpenDocPanel(args = {}) {
     else topic = 'voice_config'
   }
 
+  if (nextActive && !topic) topic = getDocPanelState().topicId || 'voice_config'
   const state = setDocPanelState({ active: nextActive, topicId: topic, source: 'agent_tool' })
 
   const effectiveTopic = topic || state.topicId
@@ -817,6 +938,42 @@ function execPersonCardMode(args = {}) {
   return JSON.stringify({ ok: true, tool: 'person_card_mode', state })
 }
 
+function execKnowledgeCortexMode(args = {}) {
+  const action = String(args.action || 'status').trim().toLowerCase()
+  if (!['show', 'open', 'hide', 'close', 'update', 'toggle', 'status'].includes(action)) {
+    return JSON.stringify({ ok: false, tool: 'knowledge_cortex_mode', error: 'unsupported action' })
+  }
+  let nextActive = null
+  if (action === 'show' || action === 'open' || action === 'update') nextActive = true
+  if (action === 'hide' || action === 'close') nextActive = false
+  if (action === 'toggle') nextActive = !getKnowledgePanelState().active
+  const state = typeof nextActive === 'boolean'
+    ? setKnowledgePanelState({
+        active: nextActive,
+        source: 'agent_tool',
+        regionId: args.region_id ?? args.regionId,
+        query: args.query,
+        documentId: args.document_id ?? args.documentId,
+      })
+    : getKnowledgePanelState()
+  if (typeof nextActive === 'boolean') {
+    emitEvent('knowledge_cortex_mode', {
+      action: state.active ? 'show' : 'hide',
+      active: state.active,
+      region_id: state.regionId,
+      query: state.query,
+      document_id: state.documentId,
+      reason: typeof args.reason === 'string' ? args.reason : '',
+    })
+    emitEvent('action', {
+      tool: 'knowledge_cortex_mode',
+      summary: state.active ? '打开知识脑区' : '关闭知识脑区',
+      detail: args.reason || '',
+    })
+  }
+  return JSON.stringify({ ok: true, tool: 'knowledge_cortex_mode', state })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 任务管理工具（通过 context 回调通知 index.js）
 // ─────────────────────────────────────────────────────────────────────────────
@@ -832,11 +989,14 @@ function execSetTask({ description, steps = [] }, context) {
 }
 
 // 收尾软门（2026-06-10）：complete_task 照常执行（不拦截——第一原则），但 runtime 查一眼
-// action_log——任务期间产出过文件/执行过命令、却没有任何验证类动作（fetch_url / browser_read /
-// review_work）时，把这个事实作为证据附在返回值里。实测失败模式：写完文件开个浏览器就汇报
+// action_log——任务期间产出过文件/执行过命令、却没有任何验证类动作（dedicated Chrome navigation /
+// snapshot / review_work）时，把这个事实作为证据附在返回值里。实测失败模式：写完文件却没检查
 // 做好了，页面 404 两次都是用户先发现的。
-const VERIFY_TOOL_NAMES = new Set(['fetch_url', 'browser_read', 'review_work'])
-const ARTIFACT_TOOL_NAMES = new Set(['write_file', 'make_dir'])
+// With snapshot-mode=full, browser_navigate itself carries the rendered page
+// snapshot and is therefore verification evidence; an extra browser_snapshot
+// call is no longer required.
+const VERIFY_TOOL_NAMES = new Set(['browser_navigate', 'browser_snapshot', 'browser_find', 'review_work'])
+const ARTIFACT_TOOL_NAMES = new Set(['write_file', 'edit_file', 'make_dir'])
 
 function unverifiedDeliveryNotice() {
   try {
@@ -857,7 +1017,7 @@ function unverifiedDeliveryNotice() {
       if (t === 'exec_command' && /curl|invoke-webrequest|invoke-restmethod|--check|--test/i.test(summary)) return ''
       if (t === 'read_file') return ''   // 读回产物也算一种核对
     }
-    return '注意：本任务产出了文件/起了服务，但收尾前没有任何验证动作（fetch_url / browser_read / review_work / 读回产物）。任务已照常收尾——如果你还没亲自确认成果真的能跑，现在就去验证；发现问题立刻修复并如实告知用户，别等用户先发现。'
+    return '注意：本任务产出了文件/起了服务，但收尾前没有任何验证动作（白龙马专用 Chrome browser_navigate 自动页面快照、browser_snapshot/browser_find、review_work 或读回产物）。任务已照常收尾——如果你还没亲自确认成果真的能跑，现在就去验证；发现问题立刻修复并如实告知用户，别等用户先发现。'
   } catch {
     return ''
   }
@@ -887,8 +1047,8 @@ function execUpdateTaskStep({ step_index, status, note = '' }, context) {
   // 这是 prompt 之外的第二道引导——不拦截、不扣工具，只用返回值给方向（符合不加硬性限制）。
   if (result?.allTerminal) {
     lines.push(result.anyFailed
-      ? '所有步骤已到终态，但有步骤失败/跳过——任务已自动收尾。先核对失败步骤是否影响总目标，再如实向用户汇报结果与缺口，不要谎称全部完成。'
-      : '所有步骤完成，任务已自动收尾。收尾前确认每步证据都成立，然后用一句话向用户汇报最终结果。')
+      ? '所有步骤已到终态，但任务仍保持活动。请自行判断失败/跳过是否影响总目标：可以补救、重规划、向用户说明缺口，或在你确认任务应当结束时显式调用 complete_task。'
+      : '所有步骤已到终态，但任务仍保持活动。请核对总体目标和每步证据；只有在你判断目标确实达成后，才显式调用 complete_task 收尾。')
   } else if (status === 'failed') {
     lines.push(result?.nextStep
       ? `这一步失败了：不要重试同样的做法——换工具或换思路再试一次；若是缺信息，在 note 里写清缺什么并直接问用户。处理完这步后，下一步是「${result.nextStep}」。`
@@ -1113,9 +1273,9 @@ function execConnectFeishu() {
   })
 }
 
-function execSetSecurity({ file_sandbox, exec_sandbox, reason = '' }) {
-  if (file_sandbox === undefined && exec_sandbox === undefined) {
-    return toolJson({ ok: false, error: '至少指定 file_sandbox 或 exec_sandbox 之一' })
+function execSetSecurity({ file_sandbox, exec_sandbox, browser_private_network, reason = '' }) {
+  if (file_sandbox === undefined && exec_sandbox === undefined && browser_private_network === undefined) {
+    return toolJson({ ok: false, error: '至少指定 file_sandbox、exec_sandbox 或 browser_private_network 之一' })
   }
   if (sceneClientCount() === 0) {
     return toolJson({ ok: false, error: '当前没有界面客户端，无法弹出确认框。请告知用户到设置页面手动修改安全沙箱配置。' })
@@ -1125,6 +1285,7 @@ function execSetSecurity({ file_sandbox, exec_sandbox, reason = '' }) {
   const changeLines = []
   if (file_sandbox !== undefined) changeLines.push(`文件沙箱将${file_sandbox ? '开启' : '关闭'}`)
   if (exec_sandbox !== undefined) changeLines.push(`执行沙箱将${exec_sandbox ? '开启' : '关闭'}`)
+  if (browser_private_network !== undefined) changeLines.push(`交互浏览器私网访问将${browser_private_network ? '授权' : '撤销'}`)
   const prompt = [reason, changeLines.join('；')].filter(Boolean).join('\n') || '确认安全设置变更？'
 
   // 待应用的变更随 surface 走（存 data.pending）：让 SceneStore 继续做唯一真相源，
@@ -1133,6 +1294,7 @@ function execSetSecurity({ file_sandbox, exec_sandbox, reason = '' }) {
   const pending = {}
   if (file_sandbox !== undefined) pending.file_sandbox = file_sandbox
   if (exec_sandbox !== undefined) pending.exec_sandbox = exec_sandbox
+  if (browser_private_network !== undefined) pending.browser_private_network = browser_private_network
 
   const id = `security-confirm-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
   sceneStore.set(id, {
@@ -1165,10 +1327,10 @@ function agentDocsHint(agent) {
   const hint = {}
   if (agent.docs_url) {
     hint.docs_url = agent.docs_url
-    hint.docs_hint = `调用失败。建议先用 fetch_url("${agent.docs_url}") 查阅 ${agent.name} 当前版本（${agent.version || 'unknown'}）的使用文档，确认正确的参数格式后重试。`
+    hint.docs_hint = `调用失败。建议用白龙马专用 Google Chrome 的 browser_navigate 打开 "${agent.docs_url}" 并读取其结果自动附带的页面快照；需要定向查找时再用 browser_find，查阅 ${agent.name} 当前版本（${agent.version || 'unknown'}）的使用文档，确认正确的参数格式后重试。`
   } else if (agent.docs_search_query) {
     hint.docs_search_query = agent.docs_search_query
-    hint.docs_hint = `调用失败。建议先用 web_search("${agent.docs_search_query}") 查找 ${agent.name} 当前版本（${agent.version || 'unknown'}）的使用文档，确认正确的调用方式后重试。`
+    hint.docs_hint = `调用失败。建议用白龙马专用 Google Chrome 的 browser_navigate 打开搜索引擎查询 "${agent.docs_search_query}"，读取其结果自动附带的页面快照；需要定向查找时再用 browser_find，查找 ${agent.name} 当前版本（${agent.version || 'unknown'}）的使用文档，确认正确的调用方式后重试。`
   }
   return hint
 }
@@ -1222,7 +1384,7 @@ async function execDelegateToAgent({ agent_id, prompt: agentPrompt, context: age
       ? [{ path: '/api/chat', body: { model: ollamaModel, messages: [{ role: 'user', content: fullPrompt }], stream: false } },
          { path: '/api/generate', body: { model: ollamaModel, prompt: fullPrompt, stream: false } }]
       : [{ path: '/api/chat', body: { message: fullPrompt, messages: [{ role: 'user', content: fullPrompt }] } },
-         { path: '/v1/chat/completions', body: { messages: [{ role: 'user', content: fullPrompt }] } },
+         { path: '/v1/responses', body: { input: [{ role: 'user', content: fullPrompt }], stream: false, store: false } },
          { path: '/chat', body: { message: fullPrompt } },
          { path: '/query', body: { query: fullPrompt } }]
 
@@ -1231,13 +1393,21 @@ async function execDelegateToAgent({ agent_id, prompt: agentPrompt, context: age
         const res = await fetch(`${base}${ep.path}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(ep.body),
+          body: stringifyJsonForTransport(ep.body),
           signal: AbortSignal.timeout(timeoutSec * 1000),
         })
         if (res.ok) {
           const data = await res.json()
-          const reply = data?.message?.content || data?.response || data?.message
-            || data?.content || data?.choices?.[0]?.message?.content || JSON.stringify(data)
+          const responsesText = Array.isArray(data?.output)
+            ? data.output
+                .filter(item => item?.type === 'message')
+                .flatMap(item => Array.isArray(item.content) ? item.content : [])
+                .filter(part => part?.type === 'output_text')
+                .map(part => part.text || '')
+                .join('')
+            : ''
+          const reply = data?.output_text || responsesText || data?.message?.content || data?.response
+            || data?.message || data?.content || JSON.stringify(data)
           return toolJson({ ok: true, agent_id, agent_name: agent.name, reply: String(reply).slice(0, 4000) })
         }
       } catch { /* 尝试下一个端点 */ }

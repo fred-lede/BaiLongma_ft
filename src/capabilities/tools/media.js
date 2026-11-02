@@ -103,7 +103,7 @@ function normalizeTTSError(err, provider) {
   return `语音合成失败：${msg}`
 }
 
-export async function execSpeak(args) {
+export async function execSpeak(args, context = {}) {
   const rawText = args.text || args.content || args.words || args.speech
   const { filename } = args
   console.log(`[speak] args:`, JSON.stringify(args))

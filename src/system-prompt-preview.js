@@ -3,8 +3,9 @@ import { runInjector, formatMemoriesForPrompt, formatActivePoliciesForPrompt, fo
 import { runRuntimeInjector } from './context/runtime-injector.js'
 import { getConfig, getKnownEntities, getOrInitBirthTime } from './db.js'
 import { getSecurity } from './config.js'
-import { formatTick, describeExistence } from './time.js'
+import { formatTick, describeExistence, nowTimestamp } from './time.js'
 import { formatTerminalStreamContext } from './terminal-stream.js'
+import { buildAutonomousTickDirections } from './runtime/tick-policy.js'
 
 function cloneStateSnapshot(stateSnapshot = {}) {
   return {
@@ -15,6 +16,7 @@ function cloneStateSnapshot(stateSnapshot = {}) {
     sessionCounter: stateSnapshot.sessionCounter || 0,
     recentActions: Array.isArray(stateSnapshot.recentActions) ? [...stateSnapshot.recentActions] : [],
     thoughtStack: Array.isArray(stateSnapshot.thoughtStack) ? [...stateSnapshot.thoughtStack] : [],
+    startupSelfCheck: stateSnapshot.startupSelfCheck ? { ...stateSnapshot.startupSelfCheck } : null,
   }
 }
 
@@ -25,6 +27,14 @@ export async function buildHeartbeatSystemPromptPreview({
   const workingState = cloneStateSnapshot(stateSnapshot)
   const injection = await runInjector({ message, state: workingState })
   const directions = [...(injection.directions || [])]
+  const awakeningRaw = getConfig('awakening_ticks_remaining')
+  const awakeningTicks = awakeningRaw === null || awakeningRaw === undefined || awakeningRaw === ''
+    ? 10
+    : Math.max(0, parseInt(awakeningRaw, 10) || 0)
+  directions.unshift(buildAutonomousTickDirections({
+    startupSelfCheckActive: !!workingState.startupSelfCheck?.active,
+    awakeningTicks,
+  }))
   const memoriesText = formatMemoriesForPrompt(injection.memories, injection.recallMemories)
   const activePoliciesText = formatActivePoliciesForPrompt(injection.activePolicies)
   const directionsText = directions.join('\n')
@@ -49,6 +59,11 @@ export async function buildHeartbeatSystemPromptPreview({
     agentName,
     persona,
     birthTime,
+    hasActiveTask: !!workingState.task,
+    currentTaskText: workingState.task || '',
+    recentActionsSummary: (workingState.recentActions || []).map(a => a?.summary || '').join(' | '),
+    currentTools: injection.tools || [],
+    isTick: true,
   })
 
   const contextBlock = buildContextBlock({
@@ -65,9 +80,12 @@ export async function buildHeartbeatSystemPromptPreview({
     task: workingState.task || null,
     taskKnowledge: taskKnowledgeText,
     extraContext,
+    awakeningTicks,
     // Runtime info 也注入预览，让 UI 看到完整 context
+    currentTime: nowTimestamp(),
     existenceDesc: describeExistence(birthTime),
     security: getSecurity(),
+    selfSnapshot: injection.selfSnapshot || null,
     selfEvolution: injection.selfEvolution || '',
   })
 

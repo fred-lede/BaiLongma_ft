@@ -1,12 +1,16 @@
+import { t, translateUiText } from "./i18n/index.js";
+
 const TOOL_ZH = {
   send_message: "发送消息",
   express: "表达",
   read_file: "读取文件",
   write_file: "写入文件",
+  edit_file: "编辑文件",
   delete_file: "删除文件",
   make_dir: "创建目录",
   list_dir: "查看目录",
-  exec_command: "执行命令",
+  run_command: "执行命令",
+  exec_command: "执行命令（旧版）",
   exec_quick_command: "快速命令",
   exec_task_command: "任务命令",
   exec_background_command: "后台命令",
@@ -14,8 +18,32 @@ const TOOL_ZH = {
   kill_process: "终止进程",
   list_processes: "列出进程",
   web_search: "搜索网页",
+  web_read: "读取网页",
   fetch_url: "抓取网页",
   browser_read: "浏览器读取网页",
+  browser_navigate: "打开网页",
+  browser_navigate_back: "返回上一页",
+  browser_navigate_forward: "前进到下一页",
+  browser_reload: "重新加载网页",
+  browser_snapshot: "查看页面内容",
+  browser_find: "查找页面内容",
+  browser_click: "点击页面元素",
+  browser_type: "输入内容",
+  browser_fill_form: "填写表单",
+  browser_select_option: "选择选项",
+  browser_press_key: "操作键盘",
+  browser_hover: "悬停页面元素",
+  browser_drag: "拖动页面元素",
+  browser_wait_for: "等待页面响应",
+  browser_handle_dialog: "处理网页弹窗",
+  browser_tabs: "管理浏览器标签页",
+  browser_take_screenshot: "截取网页画面",
+  browser_console_messages: "检查网页日志",
+  browser_resize: "调整浏览器窗口",
+  browser_close: "关闭网页",
+  browser_clear_data: "清理浏览器数据",
+  browser_set_display_mode: "切换浏览器大小",
+  system_browser_open: "用电脑浏览器打开",
   search_memory: "检索记忆",
   probe_memory: "探测记忆",
   upsert_memory: "写入记忆",
@@ -44,6 +72,7 @@ const TOOL_ZH = {
   grant_agent_delegation: "授权代理",
   complete_startup_self_check: "完成自检",
   install_tool: "安装工具",
+  install_software: "安装软件",
   uninstall_tool: "卸载工具",
   list_tools: "列出工具",
   connect_wechat: "连接微信",
@@ -60,15 +89,41 @@ const TOOL_ICON = {
   express: "🗣️",
   read_file: "📄",
   write_file: "✏️",
+  edit_file: "📝",
   delete_file: "🗑️",
   make_dir: "📁",
   list_dir: "📂",
+  run_command: "⚡",
   exec_command: "⚡",
   kill_process: "🛑",
   list_processes: "📋",
   web_search: "🔎",
+  web_read: "🌐",
   fetch_url: "🌐",
   browser_read: "🧭",
+  browser_navigate: "🌐",
+  browser_navigate_back: "↩️",
+  browser_navigate_forward: "↪️",
+  browser_reload: "🔄",
+  browser_snapshot: "👀",
+  browser_find: "🔎",
+  browser_click: "👆",
+  browser_type: "⌨️",
+  browser_fill_form: "📝",
+  browser_select_option: "☑️",
+  browser_press_key: "⌨️",
+  browser_hover: "🖱️",
+  browser_drag: "↔️",
+  browser_wait_for: "⏳",
+  browser_handle_dialog: "💬",
+  browser_tabs: "🗂️",
+  browser_take_screenshot: "📸",
+  browser_console_messages: "🧪",
+  browser_resize: "↔️",
+  browser_close: "✕",
+  browser_clear_data: "⌫",
+  browser_set_display_mode: "↗️",
+  system_browser_open: "🧭",
   search_memory: "🔍",
   probe_memory: "🩺",
   upsert_memory: "🧠",
@@ -97,6 +152,7 @@ const TOOL_ICON = {
   grant_agent_delegation: "🤝",
   complete_startup_self_check: "🩺",
   install_tool: "🔧",
+  install_software: "⬇️",
   uninstall_tool: "🔧",
   list_tools: "🧰",
   connect_wechat: "🔗",
@@ -107,6 +163,42 @@ const TOOL_ICON = {
   person_card_mode: "🪪",
   music: "🎶",
 };
+
+function normalizeToolName(name) {
+  const raw = String(name || "").trim();
+  if (TOOL_ZH[raw]) return raw;
+  if (raw.startsWith("mcp__")) {
+    const remoteName = raw.split("__").at(-1) || "";
+    if (TOOL_ZH[remoteName]) return remoteName;
+  }
+  return raw;
+}
+
+export function friendlyToolName(name, args = {}) {
+  const normalized = normalizeToolName(name);
+  if (normalized === "browser_press_key") {
+    const key = String(args?.key || "").toLowerCase();
+    if (["end", "home", "pagedown", "pageup", "space", "arrowdown", "arrowup"].includes(key)) {
+      return t("tool.scrollPage");
+    }
+  }
+  if (normalized === "browser_tabs") {
+    if (args?.action === "new") return t("tool.openNewTab");
+    if (args?.action === "select") return t("tool.selectTab");
+    if (args?.action === "close") return t("tool.closeTab");
+    if (args?.action === "list") return t("tool.listTabs");
+  }
+  if (normalized === "browser_set_display_mode") {
+    if (args?.mode === "window") return t("tool.browserWindow");
+    if (args?.mode === "card") return t("tool.browserCard");
+    return t("tool.browserDisplay");
+  }
+  return TOOL_ZH[normalized] ? translateUiText(TOOL_ZH[normalized]) : t("tool.generic");
+}
+
+export function friendlyToolIcon(name) {
+  return TOOL_ICON[normalizeToolName(name)] || "⚙️";
+}
 
 function isFailureResult(resultStr) {
   const t = (resultStr || "").trim();
@@ -125,12 +217,13 @@ export class ThoughtStream {
     this.scroller = this.el?.parentElement || null;
     this.color = color;
     this.readCSSVar = options.readCSSVar || (() => "");
-    this.thinkingLabel = options.thinkingLabel || "思考中";
+    this.thinkingLabel = options.thinkingLabel || t("thought.thinking");
     this.thinkingDoneLabel = options.thinkingDoneLabel || null;
     this.toolDetailLength = options.toolDetailLength || 160;
     this.startedAt = Date.now();
     this.curLine = null;
     this.thinkingEl = null;
+    this.commentaryEl = null;
     this.lastToolEl = null;
     this.statusEl = null;
     this.statusTimer = null;
@@ -163,7 +256,9 @@ export class ThoughtStream {
     this.curLine = document.createElement("div");
     this.curLine.className = "stream-line";
 
-    const color = this.readCSSVar(`--${this.color}`);
+    // 保留对主题变量的引用，不把当前主题的解析色值固化到内联样式。
+    // 否则从浅色切回暗色后，历史记录仍会残留浅色主题的深色文字。
+    const color = `var(--${this.color})`;
     const timeLabel = options.time || this.tStamp();
 
     const header = document.createElement("div");
@@ -185,6 +280,7 @@ export class ThoughtStream {
     }
 
     this.thinkingEl = null;
+    this.commentaryEl = null;
 
     this.el.appendChild(this.curLine);
     this.trim();
@@ -262,7 +358,7 @@ export class ThoughtStream {
     if (this.thinkingEl) return;
     const el = document.createElement("div");
     el.className = "line-thinking";
-    el.style.color = this.readCSSVar(`--${this.color}`);
+    el.style.color = `var(--${this.color})`;
     el.innerHTML = `<span class="dot"></span><span class="dot"></span><span class="dot"></span>`;
     this.curLine.appendChild(el);
     this.thinkingEl = el;
@@ -280,6 +376,23 @@ export class ThoughtStream {
     }
     this.thinkingEl = null;
     this.clearStatus();
+  }
+
+  appendCommentary(text) {
+    const chunk = String(text || "");
+    if (!chunk) return;
+    if (!this.curLine) {
+      this.newLine(this.thinkingLabel);
+      this.thinkingLine = this.curLine;
+    }
+    if (!this.commentaryEl || !this.commentaryEl.parentElement) {
+      this.commentaryEl = document.createElement("div");
+      this.commentaryEl.className = "line-text line-commentary";
+      this.curLine.appendChild(this.commentaryEl);
+    }
+    this.commentaryEl.textContent += chunk;
+    this.trim();
+    this.scrollToLatest();
   }
 
   parseJsonResult(result) {
@@ -307,15 +420,21 @@ export class ThoughtStream {
   formatWebSearchDetail(payload) {
     const results = Array.isArray(payload.results) ? payload.results : [];
     if (payload.ok === false) {
-      return `搜索失败：${payload.error || "没有拿到结果"}。关键词：${payload.query || "未提供"}`;
+      return t("thought.webSearchFailed", {
+        error: payload.error || t("thought.noResult"),
+        query: payload.query || t("thought.notProvided"),
+      });
     }
 
-    const lines = [`关键词：${payload.query || "未提供"}；找到 ${results.length} 条结果。`];
+    const lines = [t("thought.webSearchResults", {
+      query: payload.query || t("thought.notProvided"),
+      count: results.length,
+    })];
     results.slice(0, 3).forEach((item, index) => {
       const host = this.hostFromUrl(item.url);
-      const title = this.compactText(item.title || item.url || "未命名结果", 70);
+      const title = this.compactText(item.title || item.url || t("thought.untitledResult"), 70);
       const snippet = this.compactText(item.snippet || "", 90);
-      lines.push(`${index + 1}. ${title}${host ? `（${host}）` : ""}${snippet ? `：${snippet}` : ""}`);
+      lines.push(`${index + 1}. ${title}${host ? t("thought.host", { host }) : ""}${snippet ? `: ${snippet}` : ""}`);
     });
     return lines.join(" ");
   }
@@ -323,30 +442,45 @@ export class ThoughtStream {
   formatFetchUrlDetail(payload) {
     const host = this.hostFromUrl(payload.url);
     if (payload.ok === false) {
-      const status = payload.status ? `HTTP ${payload.status}` : (payload.error || "请求失败");
+      const status = payload.status ? `HTTP ${payload.status}` : (payload.error || t("thought.requestFailed"));
       if (payload.error === "no readable content extracted") {
-        return `未读到正文：页面能打开${host ? `（${host}）` : ""}，但只拿到空白、等待页或反爬验证内容。建议换一个可直接访问的来源。`;
+        return t("thought.noReadableContent", { host: host ? t("thought.host", { host }) : "" });
       }
-      return `读取失败：${status}${host ? `；来源：${host}` : ""}。${payload.hint ? this.compactText(payload.hint, 90) : "可以换一个可访问来源。"}`;
+      return t("thought.readFailed", {
+        status,
+        host: host ? t("thought.sourceHost", { host }) : "",
+        hint: payload.hint ? this.compactText(payload.hint, 90) : t("thought.tryAnotherSource"),
+      });
     }
 
-    const title = this.compactText(payload.title || host || payload.url || "网页", 80);
+    const title = this.compactText(payload.title || host || payload.url || t("thought.webpage"), 80);
     const content = this.compactText(payload.content || "", 220);
-    return `已读取：${title}${host ? `（${host}）` : ""}。${content || "页面能打开，但没有提取到可用正文。"}`;
+    return t("thought.readSuccess", {
+      title,
+      host: host ? t("thought.host", { host }) : "",
+      content: content || t("thought.noExtractedContent"),
+    });
   }
 
   formatBrowserReadDetail(payload) {
     const host = this.hostFromUrl(payload.final_url || payload.url);
     if (payload.ok === false) {
       if (payload.error === "no readable content rendered") {
-        return `浏览器已打开页面${host ? `（${host}）` : ""}，但仍未读到正文；可能需要登录、验证码或阻止自动化访问。建议换来源。`;
+        return t("thought.browserNoReadableContent", { host: host ? t("thought.host", { host }) : "" });
       }
-      return `浏览器读取失败${host ? `（${host}）` : ""}：${this.compactText(payload.error || "页面无法渲染", 120)}`;
+      return t("thought.browserReadFailed", {
+        host: host ? t("thought.host", { host }) : "",
+        error: this.compactText(payload.error || t("thought.pageRenderFailed"), 120),
+      });
     }
 
-    const title = this.compactText(payload.title || host || payload.final_url || payload.url || "网页", 80);
+    const title = this.compactText(payload.title || host || payload.final_url || payload.url || t("thought.webpage"), 80);
     const content = this.compactText(payload.content || "", 240);
-    return `浏览器已读取：${title}${host ? `（${host}）` : ""}。${content || "页面已渲染，但没有提取到可用正文。"}`;
+    return t("thought.browserReadSuccess", {
+      title,
+      host: host ? t("thought.host", { host }) : "",
+      content: content || t("thought.noRenderedContent"),
+    });
   }
 
   shortPath(p, max = 48) {
@@ -371,22 +505,70 @@ export class ThoughtStream {
 
   formatToolSubject(name, args = {}, parsed) {
     const a = args || {};
-    switch (name) {
+    switch (normalizeToolName(name)) {
       case "read_file":
       case "write_file":
+      case "edit_file":
       case "delete_file":
       case "make_dir":
       case "list_dir":
         return this.shortPath(a.path);
+      case "run_command":
       case "exec_command":
         return this.shortCommand(a.command || parsed?.command);
       case "kill_process":
         return a.pid ? `pid ${a.pid}` : "";
       case "web_search":
         return this.compactText(a.query || parsed?.query || "", 60);
+      case "web_read":
       case "fetch_url":
       case "browser_read":
         return this.hostFromUrl(a.url || parsed?.url) || this.compactText(a.url || "", 60);
+      case "browser_navigate":
+        return this.hostFromUrl(a.url) || this.compactText(a.url || "", 60);
+      case "browser_find":
+        return this.compactText(a.text || "", 60);
+      case "browser_click":
+      case "browser_type":
+      case "browser_hover":
+        return this.compactText(a.element || a.name || "", 50);
+      case "browser_fill_form":
+        return Array.isArray(a.fields) ? t("thought.items", { count: a.fields.length }) : "";
+      case "browser_select_option":
+        return this.compactText(a.element || a.name || "", 50);
+      case "browser_press_key":
+        return this.compactText(a.key || "", 24);
+      case "browser_drag": {
+        const from = this.compactText(a.startElement || a.source || "", 24);
+        const to = this.compactText(a.endElement || a.target || "", 24);
+        return from && to ? `${from} → ${to}` : from || to;
+      }
+      case "browser_wait_for":
+        return a.time != null ? t("thought.seconds", { count: a.time }) : this.compactText(a.text || a.textGone || "", 40);
+      case "browser_handle_dialog":
+        return a.accept === false ? t("thought.cancel") : t("thought.confirm");
+      case "browser_tabs":
+        return a.index != null ? t("thought.tabNumber", { count: Number(a.index) + 1 }) : "";
+      case "browser_take_screenshot":
+        return this.shortPath(a.filename || "", 48);
+      case "browser_set_display_mode":
+        if (a.mode === "window") return t("thought.largeWindow");
+        if (a.mode === "card") return t("thought.smallCard");
+        return "";
+      case "browser_clear_data": {
+        const types = Array.isArray(a.data_types) ? a.data_types.length : 0;
+        return types ? t("thought.categories", { count: types, range: a.time_range || "" }) : this.compactText(a.time_range || "", 24);
+      }
+      case "system_browser_open":
+        try {
+          return new URL(a.url || "").hostname;
+        } catch {
+          return this.compactText(a.url || "", 48);
+        }
+      case "browser_console_messages":
+        return this.compactText(a.level || "", 20);
+      case "browser_resize":
+        return a.width && a.height ? `${a.width} × ${a.height}` : "";
       case "search_memory":
         return Array.isArray(a.keywords) ? a.keywords.slice(0, 4).join(" / ") : "";
       case "upsert_memory":
@@ -425,6 +607,8 @@ export class ThoughtStream {
       case "install_tool":
       case "uninstall_tool":
         return this.compactText(a.tool_name || a.name || "", 40);
+      case "install_software":
+        return this.compactText(a.software || a.brew_name || a.url || "", 50);
       case "music":
         return this.compactText(a.title || a.action || "", 40);
       case "media_mode":
@@ -440,67 +624,73 @@ export class ThoughtStream {
     if (payload.ok === false) {
       if (payload.error === "permission denied") {
         const risk = payload.policy?.risk;
-        const reason = payload.policy?.reason || "策略拒绝";
-        const riskLabel = risk === "high" ? "高风险" : risk === "medium" ? "中风险" : risk === "low" ? "低风险" : "受限";
-        return `权限被拒绝（${riskLabel}）：${reason}`;
+        const reason = payload.policy?.reason || t("thought.policyDenied");
+        const riskLabel = risk === "high" ? t("thought.riskHigh") : risk === "medium" ? t("thought.riskMedium") : risk === "low" ? t("thought.riskLow") : t("thought.riskRestricted");
+        return t("thought.permissionDenied", { risk: riskLabel, reason });
       }
       if (payload.timed_out) {
-        return `命令超时（${Math.round((payload.timeout_ms || 0) / 1000)}s）${payload.stderr ? "；stderr：" + this.compactText(payload.stderr, 120) : ""}`;
+        return t("thought.commandTimeout", {
+          seconds: Math.round((payload.timeout_ms || 0) / 1000),
+          stderr: payload.stderr ? `; stderr: ${this.compactText(payload.stderr, 120)}` : "",
+        });
       }
-      if (payload.aborted) return "命令已被中断。";
-      const code = payload.exit_code != null ? `退出码 ${payload.exit_code}` : "执行失败";
+      if (payload.aborted) return t("thought.commandAborted");
+      const code = payload.exit_code != null ? t("thought.exitCode", { code: payload.exit_code }) : t("thought.executionFailed");
       const errOut = payload.stderr || payload.stdout || payload.error || "";
-      return `命令失败（${code}）${errOut ? "：" + this.compactText(errOut.replace(/\s+/g, " "), 160) : ""}`;
+      return t("thought.commandFailed", {
+        code,
+        detail: errOut ? `: ${this.compactText(errOut.replace(/\s+/g, " "), 160)}` : "",
+      });
     }
 
     if (payload.mode === "background") {
-      return `已转入后台运行，pid ${payload.pid}。可用 list_processes 查看，kill_process 停止。`;
+      return t("thought.backgroundProcess", { pid: payload.pid });
     }
     if (payload.mode === "promoted_to_background") {
-      return `前台超时，已转入后台，pid ${payload.pid}。`;
+      return t("thought.promotedBackground", { pid: payload.pid });
     }
 
     const stdout = String(payload.stdout || "").trim();
     if (stdout) {
       const preview = this.compactText(stdout.replace(/\s+/g, " "), 180);
-      return `输出：${preview}`;
+      return t("thought.output", { output: preview });
     }
     if (payload.stderr) {
       return `stderr：${this.compactText(payload.stderr.replace(/\s+/g, " "), 160)}`;
     }
-    return `命令完成（退出码 ${payload.exit_code ?? 0}）。`;
+    return t("thought.commandCompleted", { code: payload.exit_code ?? 0 });
   }
 
   formatGenericPermissionDenied(payload) {
     const risk = payload.policy?.risk;
-    const reason = payload.policy?.reason || "策略拒绝";
-    const riskLabel = risk === "high" ? "高风险" : risk === "medium" ? "中风险" : risk === "low" ? "低风险" : "受限";
-    return `权限被拒绝（${riskLabel}）：${reason}`;
+    const reason = payload.policy?.reason || t("thought.policyDenied");
+    const riskLabel = risk === "high" ? t("thought.riskHigh") : risk === "medium" ? t("thought.riskMedium") : risk === "low" ? t("thought.riskLow") : t("thought.riskRestricted");
+    return t("thought.permissionDenied", { risk: riskLabel, reason });
   }
 
   formatSearchMemoryDetail(payload) {
-    if (payload?.ok === false) return this.compactText(payload.error || "检索失败", 120);
+    if (payload?.ok === false) return this.compactText(payload.error || t("thought.searchFailed"), 120);
     const hits = Array.isArray(payload?.hits) ? payload.hits
       : Array.isArray(payload?.results) ? payload.results
       : Array.isArray(payload?.memories) ? payload.memories : null;
     if (hits) {
-      if (hits.length === 0) return "没有命中记忆。";
+      if (hits.length === 0) return t("thought.noMemoryHits");
       const preview = hits.slice(0, 2).map(h => this.compactText(h.summary || h.content || h.text || "", 50)).filter(Boolean).join(" ｜ ");
-      return `命中 ${hits.length} 条${preview ? "：" + preview : ""}`;
+      return t("thought.memoryHits", { count: hits.length, preview: preview ? `: ${preview}` : "" });
     }
     return "";
   }
 
   formatFileReadDetail(result) {
     const s = String(result || "").trim();
-    if (!s) return "（空文件）";
+    if (!s) return t("thought.emptyFile");
     if (s.startsWith("错误")) return this.compactText(s, 160);
-    return `内容预览：${this.compactText(s.replace(/\s+/g, " "), 160)}`;
+    return t("thought.contentPreview", { content: this.compactText(s.replace(/\s+/g, " "), 160) });
   }
 
   formatGenericOkDetail(payload, raw) {
     if (payload?.ok === false) {
-      return this.compactText(payload.error || "执行失败", 160);
+      return this.compactText(payload.error || t("thought.executionFailed"), 160);
     }
     if (payload?.ok === true) {
       const meaningful = payload.summary || payload.message || payload.detail || payload.hint;
@@ -512,16 +702,18 @@ export class ThoughtStream {
     if (!trimmed) return "";
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       // 看起来是 JSON 但解析失败（多半是后端截断了）
-      return "结果过长未展开。";
+      return t("thought.resultTooLong");
     }
     return this.compactText(trimmed.replace(/\s+/g, " "), this.toolDetailLength);
   }
 
   formatToolDetail(name, args, result) {
+    name = normalizeToolName(name);
     const parsed = this.parseJsonResult(result);
 
     // Web tools 保留原有人类化格式器
     if (parsed?.tool === "web_search" || name === "web_search") return this.formatWebSearchDetail(parsed || {});
+    if (parsed?.tool === "web_read" || name === "web_read") return this.formatFetchUrlDetail(parsed || {});
     if (parsed?.tool === "fetch_url" || name === "fetch_url") return this.formatFetchUrlDetail(parsed || {});
     if (parsed?.tool === "browser_read" || name === "browser_read") return this.formatBrowserReadDetail(parsed || {});
 
@@ -530,10 +722,10 @@ export class ThoughtStream {
       return this.formatGenericPermissionDenied(parsed);
     }
 
-    if (name === "exec_command") {
+    if (name === "run_command" || name === "exec_command") {
       if (parsed) return this.formatExecCommandDetail(parsed);
       // JSON 残缺时不展示原文，给个通用兜底
-      return "命令已执行（结果过长未展开）。";
+      return t("thought.commandResultTooLong");
     }
 
     if (name === "search_memory") {
@@ -544,29 +736,29 @@ export class ThoughtStream {
       return this.formatFileReadDetail(result);
     }
 
-    if (name === "write_file" || name === "delete_file" || name === "make_dir") {
-      if (parsed?.ok === false) return this.compactText(parsed.error || "操作失败", 160);
+    if (name === "write_file" || name === "edit_file" || name === "delete_file" || name === "make_dir") {
+      if (parsed?.ok === false) return this.compactText(parsed.error || t("thought.operationFailed"), 160);
       const raw = String(result || "").trim();
       if (raw.startsWith("错误")) return this.compactText(raw, 160);
       return ""; // 成功时不重复显示路径，subject 已经写明
     }
 
     if (name === "list_dir") {
-      if (parsed?.ok === false) return this.compactText(parsed.error || "查看失败", 160);
+      if (parsed?.ok === false) return this.compactText(parsed.error || t("thought.viewFailed"), 160);
       const items = Array.isArray(parsed?.entries) ? parsed.entries
                   : Array.isArray(parsed?.items) ? parsed.items
                   : Array.isArray(parsed?.files) ? parsed.files : null;
       if (items) {
-        if (items.length === 0) return "（空目录）";
+        if (items.length === 0) return t("thought.emptyDirectory");
         const sample = items.slice(0, 6).map(it => typeof it === "string" ? it : (it.name || "")).filter(Boolean).join(" · ");
-        return `${items.length} 项：${this.compactText(sample, 160)}`;
+        return t("thought.directoryItems", { count: items.length, sample: this.compactText(sample, 160) });
       }
       return "";
     }
 
     if (name === "send_message") {
       // 已在 subject 显示内容预览，detail 留空
-      if (parsed?.ok === false) return this.compactText(parsed.error || "发送失败", 160);
+      if (parsed?.ok === false) return this.compactText(parsed.error || t("thought.sendFailed"), 160);
       return "";
     }
 
@@ -582,36 +774,38 @@ export class ThoughtStream {
   }
 
   toolLabel(name) {
-    const zh = TOOL_ZH[name] || name;
-    const icon = TOOL_ICON[name] || "🔧";
-    return `${icon} ${zh}`;
+    return `${friendlyToolIcon(name)} ${friendlyToolName(name)}`;
+  }
+
+  toolAction(name, args = {}) {
+    return friendlyToolName(name, args);
   }
 
   tool(name, args, result, ok = undefined) {
-    if (!this.curLine) this.newLine("工具调用");
+    if (!this.curLine) this.newLine(t("thought.processing"));
     this.finalizeLastTool();
     this.clearStatus();
 
-    const zh = TOOL_ZH[name] || name;
-    const icon = TOOL_ICON[name] || "🔧";
+    const action = friendlyToolName(name, args);
+    const icon = friendlyToolIcon(name);
     const resultStr = result == null ? "" : String(result);
     const failure = ok === false || (ok !== true && isFailureResult(resultStr));
     this.hadToolCall = true;
     this.toolFailed = this.toolFailed || failure;
     const statusCls = failure ? "failed" : "success";
     const statusIcon = failure ? "✗" : "✓";
-    const statusLabel = failure ? "失败" : "成功";
+    const statusLabel = failure ? t("thought.failed") : t("thought.success");
 
     const toolEl = document.createElement("div");
     toolEl.className = `line-tool done tool-${statusCls}`;
-    toolEl.style.color = this.readCSSVar(`--${this.color}`);
+    toolEl.style.color = `var(--${this.color})`;
 
     const iconSpan = document.createElement("span");
     iconSpan.className = "tool-icon";
     iconSpan.textContent = icon;
     const nameSpan = document.createElement("span");
     nameSpan.className = "tool-name";
-    nameSpan.textContent = zh;
+    nameSpan.textContent = action;
 
     const parsedResult = this.parseJsonResult(resultStr);
     const subjectText = this.formatToolSubject(name, args, parsedResult);
@@ -671,7 +865,7 @@ export class ThoughtStream {
     const toolEl = document.createElement("div");
     const statusCls = this.toolFailed ? "failed" : "ended";
     toolEl.className = `line-tool done tool-${statusCls}`;
-    toolEl.style.color = this.readCSSVar(`--${this.color}`);
+    toolEl.style.color = `var(--${this.color})`;
 
     const iconSpan = document.createElement("span");
     iconSpan.className = "tool-icon";
@@ -679,11 +873,11 @@ export class ThoughtStream {
 
     const nameSpan = document.createElement("span");
     nameSpan.className = "tool-name";
-    nameSpan.textContent = this.hadToolCall ? "工具调用结束" : "本轮结束";
+    nameSpan.textContent = this.hadToolCall ? t("thought.allOperations") : t("thought.thisRound");
 
     const statusSpan = document.createElement("span");
     statusSpan.className = `tool-status ${statusCls}`;
-    statusSpan.textContent = this.toolFailed ? "已结束" : "完成";
+    statusSpan.textContent = this.toolFailed ? t("thought.ended") : t("thought.completed");
 
     // 空 chevron 占位，让收尾行与上面的工具行图标对齐（本行不可展开）。
     const chevron = document.createElement("span");

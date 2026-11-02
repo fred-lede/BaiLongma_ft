@@ -2,11 +2,110 @@
 // person_card_mode / focus_banner
 // （声明式 Scene 的 ui_set 在 schemas/scene.js）
 export const uiSchemas = {
+  start_browser_download_task: {
+    type: 'function',
+    function: {
+      name: 'start_browser_download_task',
+      description: 'Unavailable with BrowserSkill. Background download jobs are not integrated. Explain the limitation instead of promising a download.',
+      parameters: {
+        type: 'object',
+        properties: {
+          target: {
+            type: 'string',
+            description: 'The exact software, product, publisher-qualified app, or downloadable content requested by the user, for example "CapCut" or "腾讯出的智能体马维斯".',
+          },
+        },
+        required: ['target'],
+      },
+    },
+  },
+
+  browser_clear_data: {
+    type: 'function',
+    function: {
+      name: 'browser_clear_data',
+      description: 'Unavailable with BrowserSkill. Browser data clearing is not integrated; do not read or delete user Chrome profiles. Closing a session does not clear site data.',
+      parameters: {
+        type: 'object',
+        properties: {
+          data_types: {
+            type: 'array',
+            minItems: 1,
+            uniqueItems: true,
+            items: { type: 'string', enum: ['history', 'cookies', 'site_data', 'cache'] },
+            description: 'Data to delete. Login state usually requires both cookies and site_data. No type is selected implicitly.',
+          },
+          time_range: {
+            type: 'string',
+            enum: ['last_hour', 'last_day', 'last_7_days', 'last_30_days', 'all_time', 'custom'],
+            description: 'Must be all_time for BaiLongma dedicated Chrome. The user\'s default browser is never in scope.',
+          },
+          since: {
+            type: 'string',
+            description: 'ISO-8601 start timestamp; required only when time_range=custom.',
+          },
+          before: {
+            type: 'string',
+            description: 'Optional exclusive ISO-8601 end timestamp for a custom history range; defaults to now.',
+          },
+          origins: {
+            type: 'array',
+            uniqueItems: true,
+            items: { type: 'string' },
+            description: 'Optional HTTP(S) origins such as https://example.com. Omit to apply to all sites.',
+          },
+        },
+        required: ['data_types', 'time_range'],
+      },
+    },
+  },
+
+  system_browser_open: {
+    type: 'function',
+    function: {
+      name: 'system_browser_open',
+      description: 'Compatibility alias for browser_navigate: open the URL in the selected real Chrome Agent Window through BrowserSkill.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: {
+            type: 'string',
+            description: 'Complete http:// or https:// URL to open in the computer\'s default installed browser.',
+          },
+        },
+        required: ['url'],
+      },
+    },
+  },
+
+  browser_download_manage: {
+    type: 'function',
+    function: {
+      name: 'browser_download_manage',
+      description: 'Unavailable with BrowserSkill. Download job pause/resume/cancel/retry is not integrated. Report the limitation; never claim success or use an embedded browser fallback.',
+      parameters: {
+        type: 'object',
+        properties: {
+          download_id: {
+            type: 'string',
+            description: 'Exact id from the automatically injected active or recently finished browser download record, for example download-1.',
+          },
+          action: {
+            type: 'string',
+            enum: ['pause', 'resume', 'cancel', 'retry'],
+            description: 'Lifecycle action explicitly requested by the current user and present in available_actions.',
+          },
+        },
+        required: ['download_id', 'action'],
+      },
+    },
+  },
+
   capability_demo: {
     type: 'function',
     function: {
       name: 'capability_demo',
-      description: 'Start BaiLongma\'s visual and spoken capability showcase. When the user is asking what you/BaiLongma can do, or explicitly requests a capability/function demo/showcase, call this tool; it sends and speaks the intro itself while the visual sequence starts, so do not send a second introduction. Do not call for ordinary feasibility questions like "这个能做吗" or "能不能做 X". The demo runs as a paced sequence: weather card, streamed Chinese article writing, a maximized real Windows CMD window filling the screen with harmless random numbers for about 5 seconds, hotspot panel, then cleanup.',
+      description: 'Start BaiLongma\'s visual and spoken capability showcase. When the user is asking what you/BaiLongma can do, or explicitly requests a capability/function demo/showcase, call this tool; it sends and speaks the intro itself while the visual sequence starts, and returns terminal_delivery=true, so do not send a second introduction. Do not call for ordinary feasibility questions like "这个能做吗" or "能不能做 X". The demo runs as a paced sequence: weather card, streamed Chinese article writing, a maximized real Windows CMD window filling the screen with harmless random numbers for about 5 seconds, hotspot panel, then cleanup.',
       parameters: {
         type: 'object',
         properties: {
@@ -26,6 +125,22 @@ export const uiSchemas = {
         type: 'object',
         properties: {
           action: { type: 'string', enum: ['show', 'open', 'hide', 'close', 'toggle', 'status'], description: 'show/open opens the worldcup panel; hide/close closes it; toggle switches it; status only checks state.' },
+          reason: { type: 'string', description: 'Optional short reason for opening or closing.' },
+        },
+        required: ['action']
+      }
+    }
+  },
+
+  typhoon_mode: {
+    type: 'function',
+    function: {
+      name: 'typhoon_mode',
+      description: 'Control the typhoon monitoring panel. It visualizes live active-typhoon tracks, intensity, wind circles and forecast tracks from the Central Meteorological Observatory. Open it when the user asks to view typhoon paths or monitoring information; close it when asked. status checks current state.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['show', 'open', 'hide', 'close', 'toggle', 'status'], description: 'show/open opens the typhoon panel; hide/close closes it; toggle switches it; status only checks state.' },
           reason: { type: 'string', description: 'Optional short reason for opening or closing.' },
         },
         required: ['action']
@@ -53,7 +168,7 @@ export const uiSchemas = {
     type: 'function',
     function: {
       name: 'open_doc_panel',
-      description: 'Control the configuration documentation panel. Open it when the user needs voice, model, WeChat, or social-platform configuration help, or explicitly asks to open documentation. Close it when it is open but the conversation is unrelated to any configuration topic. Panel contents are injected as context for 30 minutes.',
+      description: 'Control the read-only user handbook. Prefer opening when the user explicitly asks to read instructions. Usually answer directly; offer help when the user is unsure. Occasionally open when visual guidance clearly helps, never solely on keyword matches. Respect user dismissal and do not automatically switch or close when the conversation changes. Configuration is performed by the user in application Settings. Reference context lasts 30 minutes.',
       parameters: {
         type: 'object',
         properties: {
@@ -78,7 +193,7 @@ export const uiSchemas = {
     type: 'function',
     function: {
       name: 'person_card_mode',
-      description: 'Control the person-card panel. Use only when the user says they do not know someone, asks who someone is or why they are popular, or when the current conversation truly needs a public-figure explanation. Do not proactively open it for ordinary Q&A. Basic profile data can update the card.',
+      description: 'Intent-gated control for the person-card panel. Call only when the user intent is to identify or understand a named real public figure (for example: who they are, why they are known, their biography), or when the user explicitly asks to show, update, or close the person card. Do not call merely because a person is mentioned. Do not call for feature discussions, code or bug reports about the person-card system, projects, products, fictional/unknown targets, writing requests, or ordinary Q&A. If the intent is uncertain, answer normally without opening the card. Basic verified profile data may update an already intended card.',
       parameters: {
         type: 'object',
         properties: {
@@ -91,6 +206,25 @@ export const uiSchemas = {
           aliases: { type: 'array', items: { type: 'string' }, description: 'Aliases, English names, or common nicknames.' },
           image: { type: 'string', description: 'Optional large image URL, preferred for the card hero image.' },
           avatar: { type: 'string', description: 'Optional avatar or person image URL.' },
+          reason: { type: 'string', description: 'Optional short reason for opening or closing.' },
+        },
+        required: ['action']
+      }
+    }
+  },
+
+  knowledge_cortex_mode: {
+    type: 'function',
+    function: {
+      name: 'knowledge_cortex_mode',
+      description: 'Intent-gated control for the local Knowledge Cortex browser. Call only when the user wants to browse, manage, inspect, or search their own knowledge regions, document collection, or source evidence, or explicitly asks to show or close this browser. Do not call merely because an ordinary question can be answered from an imported document. Do not call for feature discussions, implementation/code/bug reports about Knowledge Cortex, or normal document-grounded Q&A. If the intent is uncertain, answer normally without opening the browser.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['show', 'open', 'hide', 'close', 'update', 'toggle', 'status'], description: 'show/open opens the browser; hide/close closes it; update opens it with optional focus; toggle switches it; status only checks state.' },
+          region_id: { type: 'string', description: 'Optional knowledge region id to focus.' },
+          query: { type: 'string', description: 'Optional query to execute in the browser after opening.' },
+          document_id: { type: 'string', description: 'Optional document id to open in the detail pane.' },
           reason: { type: 'string', description: 'Optional short reason for opening or closing.' },
         },
         required: ['action']

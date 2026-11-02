@@ -1,4 +1,41 @@
 import { createMarkdownBody } from "./markdown.js";
+import { getUiClientId } from "./api-client.js";
+import { formatDateTime, t } from "./i18n/index.js";
+import { clientRequestPerformance } from "./request-performance.js";
+
+async function postTimedMessage(url, payload, prepareStartedAt) {
+  const serializeStartedAt = performance.now();
+  const body = JSON.stringify(payload);
+  const dispatchAt = performance.now();
+  const clientPrepareMs = serializeStartedAt - prepareStartedAt;
+  const clientSerializeMs = dispatchAt - serializeStartedAt;
+  if (url.endsWith("/message")) {
+    clientRequestPerformance.begin(payload.client_message_id, prepareStartedAt);
+    clientRequestPerformance.dispatched(payload);
+  }
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Bailongma-Client-Prepare-Ms": clientPrepareMs.toFixed(3),
+      "X-Bailongma-Client-Serialize-Ms": clientSerializeMs.toFixed(3),
+    },
+    body,
+  });
+  clientRequestPerformance.accepted({
+    client_message_id: payload.client_message_id,
+    request_id: response.headers.get("X-Bailongma-Request-ID"),
+  });
+  // POST acknowledgement is distinct from a model token. No message content,
+  // paths, or credentials are included in this diagnostic record.
+  console.info("[performance-client]", {
+    requestId: response.headers.get("X-Bailongma-Request-ID"),
+    clientPrepareMs: Math.round(clientPrepareMs * 100) / 100,
+    clientSerializeMs: Math.round(clientSerializeMs * 100) / 100,
+    dispatchToAcceptedHeadersMs: Math.round((performance.now() - dispatchAt) * 100) / 100,
+  });
+  return response;
+}
 
 // 把数据库/事件里的细粒度 channel 名转成 UI 友好的简化标签
 export function friendlyChannelLabel(channel) {
@@ -16,39 +53,65 @@ export function shouldAttachSystemScreenshot() {
   return false;
 }
 
+// 中文、日文等输入法确认候选时也会产生 Enter keydown。macOS 上 Chromium
+// 通常通过 isComposing 标记它，部分输入法/版本则只暴露 keyCode 229。
+export function isImeComposing(event, compositionActive = false) {
+  return Boolean(
+    compositionActive
+    || event?.isComposing
+    || event?.keyCode === 229
+    || event?.which === 229
+  );
+}
+
 export function initChat({
   apiBase,
-  maxHistory,
+  historyPageSize,
   activationWarmupKey,
   getAgentName,
   defaultInputPlaceholder,
+  isSpacePttEnabled = () => true,
   onUserMessage = null,
   openSettings = null,
 } = {}) {
+  const CHAT_PIN_STORAGE_KEY = "bailongma-chat-pinned";
   const chatHistory = document.getElementById("chat-history");
   const chatMessages = document.getElementById("chat-messages");
   const msgInput = document.getElementById("msg-input");
   const chatArea = document.getElementById("chat-area");
+  const chatPinButton = document.getElementById("chat-pin-button");
   const sendBtn = document.getElementById("send-btn");
   const pasteAttachments = document.getElementById("paste-attachments");
+  const dropOverlay = document.getElementById("chat-drop-overlay");
 
   let inputLocked = false;
   const pendingLocalSends = new Set();
   const pendingPastedImages = [];
   let closeTimer = null;
+  let chatPinned = false;
   let hasPendingJarvisMessage = false;
   let pendingMessageDismissed = false;
+  let compositionActive = false;
   let liveEl = null;  // 正在流式输出的 jarvis 气泡（边收 token 边重渲染），message 事件到达后定稿
   let audioCtx = null;
   let audioUnlocked = false;
   let warmupTimer = null;
+  let historySyncPromise = null;
+  let olderHistoryPromise = null;
+  let historyInitialized = false;
+  let oldestHistoryId = "";
+  let hasOlderHistory = true;
   const renderedMessageIds = new Set();
+  const pendingClientMessages = new Map();
   const recentRenderedKeys = new Map();
   const RENDER_DEDUPE_TTL_MS = 2 * 60 * 1000;
+  const CHAT_BOTTOM_THRESHOLD_PX = 32;
 
   const PUSH_TO_TALK_PLACEHOLDER = "按住空格键开始说话";
-  const MAX_PASTED_IMAGES = 16;
-  const MAX_PASTED_IMAGE_BYTES = 12 * 1024 * 1024;
+  const MAX_PASTED_IMAGES = 16;  const MAX_PASTED_IMAGE_BYTES = 12 * 1024 * 1024;
+  const MAX_DROPPED_RESOURCES = 8;
+  const MAX_DROPPED_RESOURCE_BYTES = 20 * 1024 * 1024;
+  const MAX_DROPPED_RESOURCE_TOTAL_BYTES = 40 * 1024 * 1024;
 
   function normalizeMessageId(value) {
     if (value === undefined || value === null || value === "") return "";
@@ -65,6 +128,15 @@ export function initChat({
     for (const [key, ts] of recentRenderedKeys) {
       if (now - ts > RENDER_DEDUPE_TTL_MS) recentRenderedKeys.delete(key);
     }
+  }
+
+  function isNearChatBottom() {
+    const distance = chatMessages.scrollHeight - chatMessages.clientHeight - chatMessages.scrollTop;
+    return distance <= CHAT_BOTTOM_THRESHOLD_PX;
+  }
+
+  function scrollChatToBottomIfFollowing(wasNearBottom) {
+    if (wasNearBottom) chatMessages.scrollTop = chatMessages.scrollHeight;
   }
 
   function claimRenderedMessage({ messageId, role, text, label, source = "event", dedupe = true } = {}) {
@@ -91,14 +163,105 @@ export function initChat({
 
   // 聚焦输入框时提示发消息，未聚焦时提示语音输入
   function idlePlaceholder() {
-    return document.activeElement === msgInput ? defaultInputPlaceholder() : PUSH_TO_TALK_PLACEHOLDER;
+    return document.activeElement === msgInput || !isSpacePttEnabled()
+      ? defaultInputPlaceholder()
+      : PUSH_TO_TALK_PLACEHOLDER;
+  }
+
+  function formatMessageTime(timestamp) {
+    const date = timestamp ? new Date(timestamp) : new Date();
+    if (!Number.isFinite(date.getTime())) return "";
+    return formatDateTime(date, { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  function parseResourceMetadata(value) {
+    if (Array.isArray(value)) return value.filter(item => item && typeof item === "object");
+    try {
+      const parsed = JSON.parse(String(value || ""));
+      return Array.isArray(parsed) ? parsed.filter(item => item && typeof item === "object") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function formatResourceBytes(value) {
+    const bytes = Math.max(0, Number(value) || 0);
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  }
+
+  function resourceExtension(name = "") {
+    const match = String(name || "").match(/\.([a-z0-9]{1,8})$/i);
+    return (match?.[1] || "FILE").toUpperCase();
+  }
+
+  function resourceStateText(state = "pending", detail = "") {
+    if (state === "uploading") return t("shell.resourceUploading");
+    if (state === "consumed") return t("shell.resourceConsumed");
+    if (state === "failed") return detail || t("shell.resourceFailed");
+    return t("shell.resourcePending");
+  }
+
+  function createResourceMessageBody(resources = [], state = "pending", detail = "") {
+    const body = document.createElement("div");
+    body.className = "chat-resource-body";
+    const list = document.createElement("div");
+    list.className = "chat-resource-list";
+
+    resources.forEach(resource => {
+      const href = String(resource.url || resource.preview_url || "");
+      const item = document.createElement(href ? "a" : "div");
+      item.className = "chat-resource-item";
+      if (href && item.tagName === "A") {
+        item.href = href;
+        item.target = "_blank";
+        item.rel = "noopener noreferrer";
+      }
+
+      if (resource.kind === "image" || String(resource.mime || "").startsWith("image/")) {
+        const image = document.createElement("img");
+        image.className = "chat-resource-thumb";
+        image.src = String(resource.preview_url || resource.url || "");
+        image.alt = String(resource.name || "image");
+        image.draggable = false;
+        item.appendChild(image);
+      } else {
+        const icon = document.createElement("span");
+        icon.className = "chat-resource-icon";
+        icon.textContent = resourceExtension(resource.name);
+        item.appendChild(icon);
+      }
+
+      const copy = document.createElement("span");
+      copy.className = "chat-resource-copy";
+      const name = document.createElement("span");
+      name.className = "chat-resource-name";
+      name.textContent = String(resource.name || "resource");
+      name.title = name.textContent;
+      const resourceDetail = document.createElement("span");
+      resourceDetail.className = "chat-resource-detail";
+      resourceDetail.textContent = [
+        String(resource.mime || "").replace(/^application\//, ""),
+        formatResourceBytes(resource.size),
+      ].filter(Boolean).join(" · ");
+      copy.append(name, resourceDetail);
+      item.appendChild(copy);
+      list.appendChild(item);
+    });
+
+    const status = document.createElement("div");
+    status.className = "chat-resource-state";
+    status.textContent = resourceStateText(state, detail);
+    body.append(list, status);
+    return body;
   }
 
   function setComposerLocked(locked, reason = "") {
     inputLocked = locked;
     msgInput.disabled = locked;
     sendBtn.disabled = locked;
-    msgInput.placeholder = locked ? (reason || "系统准备中…") : idlePlaceholder();
+    msgInput.placeholder = locked ? (reason || t("shell.systemPreparing")) : idlePlaceholder();
   }
 
   function releaseWarmupLock() {
@@ -123,13 +286,36 @@ export function initChat({
     }
 
     const seconds = Math.max(1, Math.ceil(remaining / 1000));
-    setComposerLocked(true, `刚激活 — 模型预热中… ~${seconds}s`);
+    setComposerLocked(true, t("format.warmup", { seconds }));
     if (warmupTimer) clearTimeout(warmupTimer);
     warmupTimer = setTimeout(releaseWarmupLock, remaining);
   }
 
   function isHoveringChat() {
     return chatArea.matches(":hover") || chatHistory.matches(":hover") || chatMessages.matches(":hover");
+  }
+
+  function readPinnedPreference() {
+    try { return localStorage.getItem(CHAT_PIN_STORAGE_KEY) === "1"; } catch { return false; }
+  }
+
+  function setChatPinned(pinned, { persist = true } = {}) {
+    chatPinned = Boolean(pinned);
+    chatArea.classList.toggle("chat-pinned", chatPinned);
+    chatPinButton?.setAttribute("aria-pressed", String(chatPinned));
+    chatPinButton?.setAttribute("aria-label", chatPinned ? t("shell.unpinChat") : t("shell.pinChat"));
+    if (chatPinButton) chatPinButton.title = chatPinned ? t("shell.unpin") : t("shell.pinChat");
+    if (persist) {
+      try { localStorage.setItem(CHAT_PIN_STORAGE_KEY, chatPinned ? "1" : "0"); } catch {}
+    }
+    if (chatPinned) {
+      if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+      chatHistory.classList.add("open");
+      chatArea.classList.remove("wc-collapsed", "ty-collapsed");
+    }
+    window.dispatchEvent(new CustomEvent("bailongma:chat-pin", {
+      detail: { pinned: chatPinned },
+    }));
   }
 
   function ensureAudioContext() {
@@ -201,28 +387,44 @@ export function initChat({
     return document.activeElement === msgInput || msgInput.value.trim().length > 0 || pendingPastedImages.length > 0;
   }
 
-  async function fetchChatHistory() {
+  async function fetchChatHistory({ beforeId = "" } = {}) {
     try {
-      const res = await fetch(`${apiBase}/conversations?limit=${maxHistory}`);
-      if (!res.ok) return [];
+      const url = new URL("/conversations", `${apiBase}/`);
+      url.searchParams.set("limit", String(historyPageSize));
+      if (beforeId) url.searchParams.set("before_id", String(beforeId));
+      const res = await fetch(url);
+      if (!res.ok) return null;
       const rows = await res.json();
-      if (!Array.isArray(rows)) return [];
-      return rows
+      if (!Array.isArray(rows)) return null;
+      const messages = rows
         .filter(r => r && (r.role === "user" || r.role === "jarvis") && typeof r.content === "string")
         .map(r => {
           // 外部渠道判定：channel 非空且不是本地（TUI/API），或 from_id 仍带外部前缀（兼容历史数据）
           const channel = (r.channel || "").toUpperCase();
+          if (r.role === "user" && channel === "RESOURCE") {
+            return {
+              role: "user",
+              text: r.content,
+              label: t("shell.resourceLabel"),
+              messageId: r.id,
+              timestamp: r.timestamp,
+              channel,
+              resources: parseResourceMetadata(r.resource_metadata || r.resourceMetadata),
+              resourceState: r.resource_state || r.resourceState || "pending",
+            };
+          }
           const isExternal =
             r.role === "user"
             && ((channel && channel !== "TUI" && channel !== "API" && channel !== "SYSTEM" && channel !== "REMINDER" && channel !== "APP_SIGNAL" && channel !== "VOICE" && channel !== "语音识别")
                 || /^(wechat|discord|feishu|wecom|telegram):/i.test(r.from_id || ""));
           if (isExternal) {
             const label = friendlyChannelLabel(r.channel) || r.from_id;
-            return { role: "external", text: r.content, label, messageId: r.id };
+            return { role: "external", text: r.content, label, messageId: r.id, timestamp: r.timestamp };
           }
-          return { role: r.role, text: r.content, messageId: r.id };
+          return { role: r.role, text: r.content, messageId: r.id, timestamp: r.timestamp, channel };
         });
-    } catch { return []; }
+      return { messages, rowCount: rows.length };
+    } catch { return null; }
   }
 
   function openChat(autoClose = false) {
@@ -232,12 +434,12 @@ export function initChat({
   }
 
   function closeChat() {
-    if ((hasPendingJarvisMessage && !pendingMessageDismissed) || isTyping() || isHoveringChat()) return;
+    if (chatPinned || (hasPendingJarvisMessage && !pendingMessageDismissed) || isTyping() || isHoveringChat()) return;
     chatHistory.classList.remove("open");
   }
 
   function scheduleClose(ms = 100) {
-    if ((hasPendingJarvisMessage && !pendingMessageDismissed) || isTyping() || isHoveringChat()) return;
+    if (chatPinned || (hasPendingJarvisMessage && !pendingMessageDismissed) || isTyping() || isHoveringChat()) return;
     if (closeTimer) clearTimeout(closeTimer);
     closeTimer = setTimeout(closeChat, ms);
   }
@@ -249,23 +451,76 @@ export function initChat({
   }
 
   function addMsg(role, text, options = {}) {
-    const { alert = role === "jarvis", pending = true, label, messageId, source = "event", dedupe = true } = options;
-    const defaultLabel = role === "user" ? "You" : role === "jarvis" ? getAgentName() : "Peer";
+    const {
+      alert = role === "jarvis",
+      pending = true,
+      label,
+      messageId,
+      clientMessageId,
+      source = "event",
+      dedupe = true,
+      forceScroll = false,
+      prepend = false,
+      timestamp = null,
+      channel = "",
+      resources = [],
+      resourceState = "",
+      resourceDetail = "",
+    } = options;
+    const isResourceMessage = String(channel || "").toUpperCase() === "RESOURCE" || resources.length > 0;
+    const defaultLabel = isResourceMessage
+      ? t("shell.resourceLabel")
+      : (role === "user" ? "You" : role === "jarvis" ? getAgentName() : "Peer");
     const labelText = label || defaultLabel;
     if (!claimRenderedMessage({ messageId, role, text, label: labelText, source, dedupe })) return false;
+    const shouldScrollToBottom = !prepend && (forceScroll || isNearChatBottom());
     const div = document.createElement("div");
     div.className = `msg msg-${role}`;
+    if (isResourceMessage) {
+      div.classList.add("msg-resource");
+      div.dataset.resourceState = resourceState || "pending";
+      div.dataset.resourcePreview = JSON.stringify(resources);
+    }
     const normalizedId = normalizeMessageId(messageId);
     if (normalizedId) div.dataset.messageId = normalizedId;
+    const normalizedClientMessageId = normalizeMessageId(clientMessageId);
+    if (normalizedClientMessageId) {
+      div.dataset.clientMessageId = normalizedClientMessageId;
+      pendingClientMessages.set(normalizedClientMessageId, div);
+    }
+    const meta = document.createElement("span");
+    meta.className = "msg-meta";
     const labelSpan = document.createElement("span");
     labelSpan.className = "msg-label";
     labelSpan.textContent = labelText;
-    div.appendChild(labelSpan);
-    div.appendChild(createMarkdownBody(text));
-    chatMessages.appendChild(div);
+    meta.appendChild(labelSpan);
+    const timeSpan = document.createElement("time");
+    timeSpan.className = "msg-time";
+    timeSpan.dateTime = timestamp || new Date().toISOString();
+    timeSpan.textContent = formatMessageTime(timestamp);
+    if (timestamp) timeSpan.title = formatDateTime(timestamp, {
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    });
+    meta.appendChild(timeSpan);
+    div.appendChild(meta);
+    div.appendChild(isResourceMessage
+      ? createResourceMessageBody(resources, resourceState || "pending", resourceDetail)
+      : createMarkdownBody(text));
+    if (prepend) chatMessages.insertBefore(div, chatMessages.firstChild);
+    else chatMessages.appendChild(div);
 
-    while (chatMessages.children.length > maxHistory) {
-      chatMessages.removeChild(chatMessages.firstChild);
+    // 历史渲染不应改变“有新回复待查看”等实时会话状态。
+    if (source !== "history") {
+      if (role === "jarvis") {
+        hasPendingJarvisMessage = pending;
+        pendingMessageDismissed = !pending;
+        if (alert) playJarvisAlert();
+        if (pending) openChat();
+      } else if (role === "user") {
+        hasPendingJarvisMessage = false;
+        pendingMessageDismissed = false;
+      }
     }
 
     if (role === "jarvis") {
@@ -275,26 +530,161 @@ export function initChat({
     } else if (role === "user") {
       setPendingJarvis(false)
     }
+    if (!prepend) scrollChatToBottomIfFollowing(shouldScrollToBottom);
+    return div;
+  }
 
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+  function reconcileSentMessage(clientMessageId, conversationId) {
+    const clientId = normalizeMessageId(clientMessageId);
+    if (!clientId) return false;
+    const element = pendingClientMessages.get(clientId)
+      || chatMessages.querySelector(`[data-client-message-id="${CSS.escape(clientId)}"]`);
+    if (!element) return false;
+    const messageId = normalizeMessageId(conversationId);
+    if (messageId) {
+      element.dataset.messageId = messageId;
+      renderedMessageIds.add(messageId);
+    }
+    pendingClientMessages.delete(clientId);
     return true;
   }
 
-  async function restoreChatHistory() {
-    const history = await fetchChatHistory();
-    history.forEach(i => addMsg(i.role, i.text, {
-      persist: false,
-      alert: false,
-      pending: false,
-      label: i.label,
-      messageId: i.messageId,
-      source: "history",
-    }));
-    if (history.length) {
-      pendingMessageDismissed = true;
-      chatMessages.scrollTop = chatMessages.scrollHeight;
+  function updateResourceMessageElement(element, {
+    resources = null,
+    state = "pending",
+    detail = "",
+    conversationId = "",
+  } = {}) {
+    if (!element) return false;
+    const previousResources = parseResourceMetadata(element.dataset.resourcePreview || "[]");
+    if (resources) {
+      for (const resource of previousResources) {
+        if (String(resource.preview_url || "").startsWith("blob:")) {
+          try { URL.revokeObjectURL(resource.preview_url); } catch {}
+        }
+      }
+    }
+    const nextResources = resources || previousResources;
+    element.classList.add("msg-resource");
+    element.dataset.resourceState = state;
+    element.dataset.resourcePreview = JSON.stringify(nextResources);
+    if (conversationId) {
+      element.dataset.messageId = normalizeMessageId(conversationId);
+      renderedMessageIds.add(normalizeMessageId(conversationId));
+    }
+    element.querySelector(".chat-resource-body")?.replaceWith(
+      createResourceMessageBody(nextResources, state, detail),
+    );
+    return true;
+  }
+
+  function reconcileResourceMessage(clientMessageId, conversationId, resources = [], state = "pending") {
+    const clientId = normalizeMessageId(clientMessageId);
+    const element = pendingClientMessages.get(clientId)
+      || (clientId ? chatMessages.querySelector(`[data-client-message-id="${CSS.escape(clientId)}"]`) : null);
+    if (!element) return false;
+    pendingClientMessages.delete(clientId);
+    return updateResourceMessageElement(element, {
+      resources,
+      state,
+      conversationId,
+    });
+  }
+
+  function markResourceMessagesConsumed(ids = []) {
+    for (const id of Array.isArray(ids) ? ids : []) {
+      const normalized = normalizeMessageId(id);
+      if (!normalized) continue;
+      const element = chatMessages.querySelector(`[data-message-id="${CSS.escape(normalized)}"]`);
+      if (element?.classList.contains("msg-resource")) {
+        updateResourceMessageElement(element, { state: "consumed" });
+      }
     }
   }
+
+  function restoreChatHistory() {
+    if (historySyncPromise) return historySyncPromise;
+    historySyncPromise = fetchChatHistory().then(page => {
+      if (!page) return [];
+      const { messages, rowCount } = page;
+      messages.forEach(i => addMsg(i.role, i.text, {
+        persist: false,
+        alert: false,
+        pending: false,
+        label: i.label,
+        messageId: i.messageId,
+        source: "history",
+        timestamp: i.timestamp,
+        channel: i.channel,
+        resources: i.resources || [],
+        resourceState: i.resourceState || "",
+      }));
+      if (!historyInitialized || !oldestHistoryId) {
+        oldestHistoryId = normalizeMessageId(messages[0]?.messageId);
+        hasOlderHistory = rowCount >= historyPageSize;
+      }
+      historyInitialized = true;
+      if (messages.length) {
+        pendingMessageDismissed = true;
+      }
+      return messages;
+    }).finally(() => {
+      historySyncPromise = null;
+    });
+    return historySyncPromise;
+  }
+
+  function loadOlderHistory() {
+    if (olderHistoryPromise || !historyInitialized || !hasOlderHistory || !oldestHistoryId) {
+      return olderHistoryPromise || Promise.resolve([]);
+    }
+    const beforeId = oldestHistoryId;
+    olderHistoryPromise = fetchChatHistory({ beforeId }).then(page => {
+      if (!page) return [];
+      const { messages, rowCount } = page;
+      if (!messages.length) {
+        hasOlderHistory = false;
+        return [];
+      }
+
+      const previousScrollTop = chatMessages.scrollTop;
+      const previousScrollHeight = chatMessages.scrollHeight;
+      const anchor = chatMessages.firstElementChild;
+      const previousAnchorTop = anchor?.getBoundingClientRect().top ?? 0;
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const item = messages[index];
+        addMsg(item.role, item.text, {
+          persist: false,
+          alert: false,
+          pending: false,
+          label: item.label,
+          messageId: item.messageId,
+          source: "history",
+          prepend: true,
+          timestamp: item.timestamp,
+          channel: item.channel,
+          resources: item.resources || [],
+          resourceState: item.resourceState || "",
+        });
+      }
+      oldestHistoryId = normalizeMessageId(messages[0]?.messageId) || oldestHistoryId;
+      hasOlderHistory = rowCount >= historyPageSize;
+      const addedHeight = chatMessages.scrollHeight - previousScrollHeight;
+      chatMessages.scrollTop = previousScrollTop + addedHeight;
+      if (anchor) {
+        const remainingShift = anchor.getBoundingClientRect().top - previousAnchorTop;
+        if (remainingShift) chatMessages.scrollTop += remainingShift;
+      }
+      return messages;
+    }).finally(() => {
+      olderHistoryPromise = null;
+    });
+    return olderHistoryPromise;
+  }
+
+  chatMessages.addEventListener("scroll", () => {
+    if (chatMessages.scrollTop <= 48) loadOlderHistory();
+  }, { passive: true });
 
   // text 显式传入时直接发送、不经过输入框（语音识别用：voice 完全不在 msg-input 留草稿）；
   // 不传 text 则保持原行为，从输入框读取并清空。
@@ -457,7 +847,132 @@ export function initChat({
     openChat();
   }
 
+  function droppedFilePreview(file) {
+    const mime = String(file?.type || "application/octet-stream");
+    const resource = {
+      name: String(file?.name || "resource"),
+      mime,
+      size: Number(file?.size || 0),
+      kind: mime.startsWith("image/") ? "image" : "file",
+    };
+    if (resource.kind === "image") {
+      try { resource.preview_url = URL.createObjectURL(file); } catch {}
+    }
+    return resource;
+  }
+
+  function addFailedResourceMessage(resources, detail) {
+    const element = addMsg("user", resources.map(item => item.name).join("\n"), {
+      label: t("shell.resourceLabel"),
+      channel: "RESOURCE",
+      resources,
+      resourceState: "failed",
+      resourceDetail: detail,
+      dedupe: false,
+      forceScroll: true,
+    });
+    openChat();
+    return element;
+  }
+
+  async function stageDroppedResourceFiles(files = []) {
+    const prepareStartedAt = performance.now();
+    const selected = Array.from(files || []).filter(file => file instanceof File);
+    if (!selected.length) return;
+    const previews = selected.slice(0, MAX_DROPPED_RESOURCES).map(droppedFilePreview);
+    const totalBytes = selected.reduce((sum, file) => sum + Number(file.size || 0), 0);
+    if (
+      selected.length > MAX_DROPPED_RESOURCES
+      || selected.some(file => Number(file.size || 0) > MAX_DROPPED_RESOURCE_BYTES)
+      || totalBytes > MAX_DROPPED_RESOURCE_TOTAL_BYTES
+    ) {
+      addFailedResourceMessage(previews, t("shell.resourceTooLarge"));
+      return;
+    }
+
+    const clientMessageId = newClientMessageId();
+    const element = addMsg("user", previews.map(item => item.name).join("\n"), {
+      label: t("shell.resourceLabel"),
+      channel: "RESOURCE",
+      resources: previews,
+      resourceState: "uploading",
+      clientMessageId,
+      dedupe: false,
+      forceScroll: true,
+    });
+    openChat();
+
+    try {
+      const resources = await Promise.all(selected.map(async file => ({
+        name: file.name || "resource",
+        mime: file.type || "application/octet-stream",
+        size: file.size || 0,
+        data_url: await readFileAsDataUrl(file),
+      })));
+      const response = await postTimedMessage(`${apiBase}/message/resources`, {
+        from_id: "ID:000001",
+        client_id: getUiClientId(),
+        client_message_id: clientMessageId,
+        resources,
+      }, prepareStartedAt);
+      let responseBody = {};
+      try { responseBody = await response.json(); } catch {}
+      if (!response.ok) throw new Error(responseBody.error || `HTTP ${response.status}`);
+      reconcileResourceMessage(
+        responseBody.client_message_id || clientMessageId,
+        responseBody.conversation_id || responseBody.conversationId,
+        responseBody.resources || previews,
+        responseBody.resource_state || "pending",
+      );
+    } catch (error) {
+      pendingClientMessages.delete(clientMessageId);
+      updateResourceMessageElement(element, {
+        state: "failed",
+        detail: error?.message || t("shell.resourceFailed"),
+      });
+      console.warn("[drop resources]", error?.message || error);
+    }
+  }
+
+  let fileDragDepth = 0;
+  function isFileDrag(event) {
+    return Array.from(event?.dataTransfer?.types || []).includes("Files");
+  }
+  function isOwnedDropzone(event) {
+    return Boolean(event?.target?.closest?.(".aivideo-dropzone"));
+  }
+  function hideDropOverlay() {
+    fileDragDepth = 0;
+    if (dropOverlay) dropOverlay.hidden = true;
+  }
+
+  window.addEventListener("dragenter", event => {
+    if (!isFileDrag(event) || isOwnedDropzone(event) || event.defaultPrevented) return;
+    event.preventDefault();
+    fileDragDepth += 1;
+    if (dropOverlay) dropOverlay.hidden = false;
+  });
+  window.addEventListener("dragover", event => {
+    if (!isFileDrag(event) || isOwnedDropzone(event) || event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    if (dropOverlay) dropOverlay.hidden = false;
+  });
+  window.addEventListener("dragleave", event => {
+    if (!isFileDrag(event) || isOwnedDropzone(event)) return;
+    fileDragDepth = Math.max(0, fileDragDepth - 1);
+    if (fileDragDepth === 0 && dropOverlay) dropOverlay.hidden = true;
+  });
+  window.addEventListener("drop", event => {
+    if (!isFileDrag(event) || isOwnedDropzone(event) || event.defaultPrevented) return;
+    event.preventDefault();
+    const files = Array.from(event.dataTransfer?.files || []);
+    hideDropOverlay();
+    void stageDroppedResourceFiles(files);
+  });
+
   async function send({ channel = null, label = null, text = null } = {}) {
+    const prepareStartedAt = performance.now();
     if (inputLocked) return;
     const fromInput = (text == null);
     const rawContent = (fromInput ? msgInput.value : text).trim();
@@ -481,7 +996,13 @@ export function initChat({
     }
     // If onUserMessage returns a string, use it as the backend payload; if it returns false, skip the backend call
     const override = onUserMessage?.(content);
-    addMsg("user", prepared.displayContent || content, { label: label || undefined, dedupe: false });
+    const clientMessageId = newClientMessageId();
+    addMsg("user", prepared.displayContent || content, {
+      label: label || undefined,
+      clientMessageId,
+      dedupe: false,
+      forceScroll: true,
+    });
     openChat();
     scheduleClose(1000);
     if (override === false) {
@@ -491,14 +1012,23 @@ export function initChat({
 
     try {
       const backendText = (typeof override === "string") ? override : content;
-      const payload = { content: backendText, from_id: "ID:000001", client_message_id: newClientMessageId() };
+      const payload = {
+        content: backendText,
+        from_id: "ID:000001",
+        client_id: getUiClientId(),
+        client_message_id: clientMessageId,
+      };
       if (prepared.attachments.length && backendText === content) payload.attachments = prepared.attachments;
       if (channel) payload.channel = channel;
-      const resp = await fetch(`${apiBase}/message`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      if (String(channel || "").toUpperCase() === "VOICE" || channel === "语音识别") {
+        window.bailongmaVoiceDiag?.("voice-message-post", {
+          client_id: payload.client_id,
+          client_message_id: clientMessageId,
+          channel,
+          text_length: backendText.length,
+        });
+      }
+      const resp = await postTimedMessage(`${apiBase}/message`, payload, prepareStartedAt);
       if (!resp.ok) {
         let message = `HTTP ${resp.status}`;
         try {
@@ -507,9 +1037,19 @@ export function initChat({
         } catch {}
         throw new Error(message);
       }
+      const responseBody = await resp.json();
+      if (String(channel || "").toUpperCase() === "VOICE" || channel === "语音识别") {
+        window.bailongmaVoiceDiag?.("voice-message-accepted", {
+          client_id: responseBody.client_id || payload.client_id,
+          client_message_id: responseBody.client_message_id || clientMessageId,
+          conversation_id: responseBody.conversation_id || 0,
+        });
+      }
+      reconcileSentMessage(clientMessageId, responseBody.conversation_id || responseBody.conversationId);
     } catch (error) {
+      clientRequestPerformance.failed({ client_message_id: clientMessageId });
       console.warn("[send]", error.message);
-      addMsg("jarvis", "发送失败 — 请检查本地服务是否运行。");
+      addMsg("jarvis", t("shell.sendFailed"));
       openChat(true);
     } finally {
       pendingLocalSends.delete(pendingKey);
@@ -521,12 +1061,14 @@ export function initChat({
     openChat();
   });
   chatArea.addEventListener("mouseleave", () => scheduleClose());
+  chatPinButton?.addEventListener("click", () => setChatPinned(!chatPinned));
   msgInput.addEventListener("focus", () => {
     openChat();
     if (!inputLocked) msgInput.placeholder = defaultInputPlaceholder();
   });
   msgInput.addEventListener("blur", () => {
-    if (!inputLocked) msgInput.placeholder = PUSH_TO_TALK_PLACEHOLDER;
+    compositionActive = false;
+    if (!inputLocked) msgInput.placeholder = idlePlaceholder();
     if (!isTyping()) scheduleClose();
     // 延迟关闭，让命令项的 mousedown 先触发
     setTimeout(hideSlashMenu, 120);
@@ -598,7 +1140,15 @@ export function initChat({
       openChat()
     });
   }
+  msgInput.addEventListener("compositionstart", () => {
+    compositionActive = true;
+  });
+  msgInput.addEventListener("compositionend", () => {
+    compositionActive = false;
+  });
   msgInput.addEventListener("keydown", event => {
+    // 输入法中的 Enter/方向键用于确认或选择候选，不能触发发送或斜杠菜单。
+    if (isImeComposing(event, compositionActive)) return;
     if (handleSlashKeydown(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -606,6 +1156,9 @@ export function initChat({
     }
   });
   sendBtn.addEventListener("click", () => send());
+  window.addEventListener("bailongma:space-ptt-change", () => {
+    if (!inputLocked) msgInput.placeholder = idlePlaceholder();
+  });
 
   // 初始未聚焦：显示语音输入提示
   if (!inputLocked) msgInput.placeholder = idlePlaceholder();
@@ -617,27 +1170,27 @@ export function initChat({
   const SLASH_COMMANDS = [
     {
       cmd: "/llm", keys: ["llm", "模型", "model"],
-      label: "配置 LLM 模型", desc: "选择大模型服务商并填入 API Key",
+      label: t("slash.llmLabel"), desc: t("slash.llmDescription"),
       run: () => openSettings?.("llm"),
     },
     {
       cmd: "/voice", keys: ["voice", "asr", "语音对话", "语音识别", "shibie"],
-      label: "配置语音对话", desc: "麦克风转文字 + 回复转语音",
+      label: t("slash.voiceLabel"), desc: t("slash.voiceDescription"),
       run: () => openSettings?.("voice"),
     },
     {
       cmd: "/tts", keys: ["tts", "语音合成", "hecheng"],
-      label: "配置语音合成", desc: "Agent 回复转语音 · 豆包/MiniMax/OpenAI",
+      label: t("slash.ttsLabel"), desc: t("slash.ttsDescription"),
       run: openVoiceTTS,
     },
     {
       cmd: "/video", keys: ["video", "视频", "视频生成", "seedance", "huoshan"],
-      label: "配置视频生成", desc: "AI 视频生成 · 火山方舟 Seedance",
+      label: t("slash.videoLabel"), desc: t("slash.videoDescription"),
       run: prefillVideoConfig,
     },
     {
       cmd: "/help", keys: ["help", "帮助", "命令"],
-      label: "查看全部命令", desc: "列出所有可用斜杠命令",
+      label: t("slash.helpLabel"), desc: t("slash.helpDescription"),
       run: showSlashHelp,
     },
   ];
@@ -665,7 +1218,7 @@ export function initChat({
     if (!slashItems.length) {
       const empty = document.createElement("div");
       empty.className = "slash-empty";
-      empty.textContent = "无匹配命令";
+      empty.textContent = t("shell.noMatchingCommand");
       slashMenu.appendChild(empty);
       return;
     }
@@ -751,7 +1304,7 @@ export function initChat({
 
   function prefillVideoConfig() {
     // 视频生成（火山方舟 Seedance）没有独立设置面板，靠对话引导配置
-    msgInput.value = "我想配置视频生成（火山方舟 Seedance），请告诉我怎么申请 API Key 以及如何填入";
+    msgInput.value = t("slash.videoPrompt");
     openChat();
     autoGrowInput();
     try { msgInput.focus(); } catch {}
@@ -759,12 +1312,13 @@ export function initChat({
 
   function showSlashHelp() {
     const lines = SLASH_COMMANDS.map(c => `· \`${c.cmd}\` — ${c.label}：${c.desc}`).join("\n");
-    addMsg("jarvis", `可用命令（在输入框输入 \`/\` 调出菜单）：\n\n${lines}`, { alert: false, pending: false });
+    addMsg("jarvis", `${t("slash.helpIntro")}\n\n${lines}`, { alert: false, pending: false });
     openChat();
   }
 
   document.addEventListener("pointerdown", event => {
     if (chatArea.contains(event.target)) return;
+    if (chatPinned) return;
     if (hasPendingJarvisMessage && !isTyping()) {
       pendingMessageDismissed = true;
       closeChat();
@@ -778,6 +1332,8 @@ export function initChat({
       chatHistory.classList.remove("open");
     }
   });
+
+  setChatPinned(readPinnedPreference(), { persist: false });
 
   function deleteLastUserMsg() {
     const msgs = chatMessages.querySelectorAll('.msg-user')
@@ -794,6 +1350,7 @@ export function initChat({
   // 该气泡始终是最后一个 .msg-jarvis，所以打断 ✋（updateLastJarvisMsg）照常作用其上。
   function beginLiveJarvisMsg({ alert = true } = {}) {
     if (liveEl) finalizeLiveJarvisMsg(null);  // 兜底：上一轮孤儿气泡先定稿
+    const shouldScrollToBottom = isNearChatBottom();
     const div = document.createElement("div");
     div.className = "msg msg-jarvis msg-live";
     const labelSpan = document.createElement("span");
@@ -802,27 +1359,28 @@ export function initChat({
     div.appendChild(labelSpan);
     div.appendChild(createMarkdownBody(""));
     chatMessages.appendChild(div);
-    while (chatMessages.children.length > maxHistory) {
-      chatMessages.removeChild(chatMessages.firstChild);
-    }
     liveEl = div;
     setPendingJarvis(true)
     if (alert) playJarvisAlert();
     openChat();
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    scrollChatToBottomIfFollowing(shouldScrollToBottom);
   }
 
   function updateLiveJarvisMsg(text) {
     if (!liveEl) return;
+    const shouldScrollToBottom = isNearChatBottom();
     const children = Array.from(liveEl.children);
     for (let i = 1; i < children.length; i++) children[i].remove();
-    liveEl.appendChild(createMarkdownBody(text));
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    const body = createMarkdownBody(text);
+    liveEl.appendChild(body);
+    scrollChatToBottomIfFollowing(shouldScrollToBottom);
+    return body;
   }
 
   // text 为字符串则替换为权威全文；为 null 仅去掉 live 标记（保留已流出的内容）
   function finalizeLiveJarvisMsg(text, options = {}) {
     if (!liveEl) return false;
+    const shouldScrollToBottom = isNearChatBottom();
     if (typeof text === "string") {
       const labelText = getAgentName();
       if (!claimRenderedMessage({ messageId: options.messageId, role: "jarvis", text, label: labelText, source: options.source || "event" })) {
@@ -834,11 +1392,13 @@ export function initChat({
       if (normalizedId) liveEl.dataset.messageId = normalizedId;
       const children = Array.from(liveEl.children);
       for (let i = 1; i < children.length; i++) children[i].remove();
-      liveEl.appendChild(createMarkdownBody(text));
+      const body = createMarkdownBody(text);
+      liveEl.appendChild(body);
+      if (options.performance) clientRequestPerformance.textRendered(options.performance, body);
     }
     liveEl.classList.remove("msg-live");
     liveEl = null;
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    scrollChatToBottomIfFollowing(shouldScrollToBottom);
     return true;
   }
 
@@ -847,12 +1407,13 @@ export function initChat({
   function updateLastJarvisMsg(newText) {
     const msgs = chatMessages.querySelectorAll('.msg-jarvis');
     if (!msgs.length) return;
+    const shouldScrollToBottom = isNearChatBottom();
     const last = msgs[msgs.length - 1];
     // Remove the original markdown body (all child nodes after the label span)
     const children = Array.from(last.children);
     for (let i = 1; i < children.length; i++) children[i].remove();
     last.appendChild(createMarkdownBody(newText));
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    scrollChatToBottomIfFollowing(shouldScrollToBottom);
   }
 
   return {
@@ -868,6 +1429,9 @@ export function initChat({
     isTyping,
     openChat,
     restoreChatHistory,
+    reconcileSentMessage,
+    reconcileResourceMessage,
+    markResourceMessagesConsumed,
     send,
     unlockAudioOnFirstGesture,
   };

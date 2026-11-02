@@ -1,4 +1,4 @@
-import { emitEvent } from './events.js'
+import { emitEvent } from './runtime/events.js'
 
 const MAX_CHUNKS = 800
 const MAX_TOTAL_CHARS = 120_000
@@ -107,7 +107,7 @@ function isTerminalStreamWindowSnapshot(win) {
   if (win.kind === 'terminal_stream' || win.role === 'terminal_stream') return true
   if (win.terminal_stream_id) return true
   const title = compactTerminalTitle(win.title)
-  return title === DEFAULT_TITLE || title.startsWith('Writing ')
+  return title === DEFAULT_TITLE || title.startsWith('Writing ') || title.startsWith('Editing ')
 }
 
 function findTerminalStreamWindow(layout = null) {

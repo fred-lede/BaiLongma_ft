@@ -8,6 +8,7 @@ export const CHANNEL_NORMALIZE = {
   TELEGRAM: 'TELEGRAM',
   TUI: 'TUI',
   API: 'TUI',
+  RESOURCE: 'TUI',
   voice: 'TUI',
   VOICE: 'TUI',
   '语音识别': 'TUI',

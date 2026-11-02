@@ -1,3 +1,5 @@
+const MAX_TIMER_DELAY_MS = 2_147_000_000
+
 export function createConsciousnessLoop({
   runTurn,
   runTurnWatchdogMs,
@@ -6,6 +8,7 @@ export function createConsciousnessLoop({
   clearCurrentExecution,
   emitEvent,
   enqueueDueReminders,
+  enqueueDueInformationActivations = () => {},
   hasMessages,
   popMessage,
   hasUserMessages,
@@ -13,8 +16,8 @@ export function createConsciousnessLoop({
   formatTick,
   consumeTickerTick,
   decrementAwakeningTick,
-  advanceExplorationTask,
   isStartupSelfCheckActive,
+  isHeartbeatEnabled,
   isRunning,
   setScheduler,
   setInterruptCallback,
@@ -26,6 +29,7 @@ export function createConsciousnessLoop({
   getAwakeningTicks,
   isTaskActive,
   getNextPendingReminder,
+  getNextPendingInformationActivation = () => null,
   getQuotaStatus,
   startConsolidationLoop,
   ensureStartupSelfCheckState,
@@ -69,6 +73,7 @@ export function createConsciousnessLoop({
         // 立即清掉全局 execution 引用，避免后续 message 进来还 abort 同一个 controller
         clearCurrentExecution()
         try { emitEvent('error', { label: 'watchdog', error: `runTurn stuck > ${runTurnWatchdogMs / 1000}s` }) } catch {}
+        msg?.performanceTrace?.finish({ status: 'watchdog' })
         const err = new Error('runTurn watchdog timeout')
         err.name = 'WatchdogTimeoutError'
         reject(err)
@@ -86,17 +91,25 @@ export function createConsciousnessLoop({
     processing = true
     lastTickAborted = false
     let autoTick = false
-    let selfCheckActiveAtStart = false
+    let tickerRevisionAtStart = null
 
     try {
       enqueueDueReminders()
+      enqueueDueInformationActivations()
       if (hasMessages()) {
         const msg = popMessage()
-        const lane = msg.queueName === 'background' ? 'BG' : 'L1'
+        const lane = msg.runtimeLane === 'l3'
+          ? 'L3'
+          : (msg.runtimeLane === 'information'
+              ? 'INFO'
+              : (msg.queueName === 'background' ? 'BG' : 'L1'))
         await runTurnWithWatchdog(msg.raw, `${lane} message from ${msg.fromId}`, msg)
       } else {
+        // 防御性边界：即使某个旧 timer、测试入口或外部调用直接触发 onTick，
+        // 关闭心跳后也不能漏跑一轮自主 L2。首次启动自检是唯一例外。
+        if (!isHeartbeatEnabled() && !isStartupSelfCheckActive()) return
         autoTick = true
-        selfCheckActiveAtStart = isStartupSelfCheckActive()
+        tickerRevisionAtStart = getTickerStatus()?.revision ?? null
         const tick = formatTick()
         await runTurnWithWatchdog(tick, 'L2 TICK', null)
       }
@@ -106,16 +119,27 @@ export function createConsciousnessLoop({
       if (err?.name === 'WatchdogTimeoutError') {
         lastTickAborted = true
       } else {
+        // A failed autonomous turn did not consume a meaningful heartbeat.
+        // Preserve cadence/awakening state so the next Tick can retry or make
+        // a different judgment with the error visible in logs.
+        if (autoTick) lastTickAborted = true
         console.error('[onTick] runTurn 抛出未处理异常:', err?.stack || err?.message || err)
       }
     } finally {
       processing = false
-      consumeTickerTick()
-      // When interrupted by the user, do not decrement the tick or advance exploration — retry next heartbeat
-      if (!lastTickAborted) {
+      // Cadence TTL and awakening state describe autonomous heartbeats, not
+      // user/background messages that happen to share this scheduler entry.
+      // A cadence created during this Tick starts governing the *next* Tick;
+      // do not immediately spend one of its requested TTL rounds.
+      const tickerWasReconfigured = autoTick
+        && tickerRevisionAtStart !== null
+        && getTickerStatus()?.revision !== tickerRevisionAtStart
+      if (autoTick && !lastTickAborted && !tickerWasReconfigured) consumeTickerTick()
+      // When interrupted by the user, retry the same awakening moment on the
+      // next heartbeat. There is no runtime-driven exploration index anymore;
+      // deciding what the awakening moment means belongs to the model.
+      if (autoTick && !lastTickAborted) {
         decrementAwakeningTick()
-        // Do not advance exploration index during self-check; exploration begins sequentially after self-check ends
-        if (autoTick && !selfCheckActiveAtStart) advanceExplorationTask()
       }
     }
   }
@@ -131,6 +155,7 @@ export function createConsciousnessLoop({
     if (currentTimer) { clearTimeout(currentTimer); currentTimer = null }
 
     enqueueDueReminders()
+    enqueueDueInformationActivations()
 
     const hasPending = hasMessages()
     const hasPendingUser = hasUserMessages()
@@ -139,9 +164,11 @@ export function createConsciousnessLoop({
     const customMs = getCustomIntervalMs()
     const taskActive = isTaskActive()
     const nextReminder = getNextPendingReminder()
+    const nextInformationActivation = getNextPendingInformationActivation()
     const baseTickInterval = getBaseTickInterval()
+    const heartbeatEnabled = isHeartbeatEnabled()
 
-    let interval
+    let interval = null
     let label
     if (hasPendingUser) {
       interval = 0
@@ -149,6 +176,8 @@ export function createConsciousnessLoop({
     } else if (hasPending) {
       interval = 0
       label = 'immediate (background message pending)'
+    } else if (!heartbeatEnabled) {
+      label = 'heartbeat disabled'
     } else if (rateLimited) {
       interval = getTickInterval(baseTickInterval)
       label = `rate-limited (${interval / 1000}s)`
@@ -170,15 +199,30 @@ export function createConsciousnessLoop({
 
     if (nextReminder) {
       const dueInMs = Math.max(0, new Date(nextReminder.due_at).getTime() - Date.now())
-      if (dueInMs < interval) {
-        interval = dueInMs
-        label = `reminder fires in ${Math.ceil(dueInMs / 1000)}s`
+      if (interval === null || dueInMs < interval) {
+        // Node 的 setTimeout 超过约 24.8 天会溢出并几乎立即触发。心跳关闭时，
+        // 下一个提醒可能是唯一计时源，因此分段睡眠并在醒来后重新计算。
+        interval = Math.min(dueInMs, MAX_TIMER_DELAY_MS)
+        label = dueInMs > MAX_TIMER_DELAY_MS
+          ? `heartbeat disabled; reminder rescan in ${Math.ceil(interval / 1000)}s`
+          : `reminder fires in ${Math.ceil(dueInMs / 1000)}s`
+      }
+    }
+
+    if (nextInformationActivation?.dueAt) {
+      const dueInMs = Math.max(0, new Date(nextInformationActivation.dueAt).getTime() - Date.now())
+      if (Number.isFinite(dueInMs) && (interval === null || dueInMs < interval)) {
+        interval = Math.min(dueInMs, MAX_TIMER_DELAY_MS)
+        label = dueInMs > MAX_TIMER_DELAY_MS
+          ? `heartbeat disabled; information rescan in ${Math.ceil(interval / 1000)}s`
+          : `information activation in ${Math.ceil(dueInMs / 1000)}s`
       }
     }
 
     const quota = getQuotaStatus()
     console.log(`[quota] ${quota.rpmUsed} RPM | ${quota.tpmUsed} TPM | ratio ${quota.ratio} | queue U:${queueSnapshot.user} B:${queueSnapshot.background} | next tick ${label}`)
-    emitEvent('quota', { ...quota, nextTickMs: interval, ticker: getTickerStatus(), queue: queueSnapshot })
+    emitEvent('quota', { ...quota, nextTickMs: interval, heartbeatEnabled, ticker: getTickerStatus(), queue: queueSnapshot })
+    if (interval === null) return
     currentTimer = setTimeout(async () => {
       currentTimer = null
       // try/finally 兜底：即使 onTick 抛错（理论上 onTick 自己已 catch，watchdog 也吞了
@@ -246,7 +290,7 @@ export function createConsciousnessLoop({
     }
 
     // Whether to fire an immediate L2 TICK is up to the caller; initial activation uses it to trigger self-check.
-    if (runImmediateTick) {
+    if (runImmediateTick && (isHeartbeatEnabled() || isStartupSelfCheckActive() || hasMessages())) {
       await onTick()
     }
     scheduleNextTick()

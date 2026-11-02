@@ -1,3 +1,5 @@
+import { browserBackend, BROWSERSKILL_CONTEXT } from '../mcp/browser-backend.js'
+import { measurePerformance } from '../runtime/performance-trace.js'
 // =============================================================================
 // capability-registry.js —— 能力机制（Capability Mechanism）唯一真相源
 //
@@ -12,9 +14,9 @@
 //   声明式单元，让每个能力的关键词、工具、工作流、数据只剩一处。
 //
 // 关键设计：保留「分面解耦」。现有架构故意让 tools / context / prefeed 各有自己的
-//   激活条件（例：热点工具只在 TICK 注入、世界杯工具根本不自动注入、但两者的 prompt
-//   块都随关键词注入）。强行用单一 detect 会把「关键词自动加载工具」加回来——正是先前
-//   特意删掉的。所以每个能力分别声明：
+//   激活条件（例：热点、世界杯工具都不自动注入，但两者的 prompt 块随关键词注入）。
+//   强行用单一 detect 会把「关键词自动加载工具」加回来——正是先前特意删掉的。
+//   所以每个能力分别声明：
 //     - detect(ctx)   领域相关信号 → 控 context 注入 +（默认）tool 注入门
 //     - toolWhen(ctx) tool 自动注入条件（可覆盖 detect；不写则用 detect）
 //     - prefeed(ctx)  运行时数据预喂（自门控，复用现成 build 函数）
@@ -27,16 +29,56 @@
 import { isSoftwareInstallRequest, SOFTWARE_INSTALL_TRIGGERS } from '../software-install-intent.js'
 import { buildHotspotRuntimeContext } from '../hotspots.js'
 import { buildWorldcupRuntimeContext } from '../worldcup.js'
+import { buildTyphoonRuntimeContext } from '../typhoon.js'
 import { buildWeatherRuntimeContext } from '../weather.js'
+import { buildMacOSMusicRuntimeContext } from './tools/macos-music.js'
 import { listApiSlotCapabilities } from './api-slots.js'
+import {
+  isExplicitBrowserDisplayModeIntent,
+  isSystemBrowserIntent,
+} from '../mcp/browser-display.js'
+import { isExplicitAgentBrowserDataDeletionRequest } from '../mcp/browser-data-intent.js'
 
 // ---- 已迁能力的工具名数组（本模块为唯一定义处；tool-router 从这里 import）----
-export const WEB_TOOLS = ['web_search', 'fetch_url', 'browser_read']
+// Stable public browser tool names adapted to the pinned Chrome DevTools MCP.
+// Keep this list intentionally narrower than the upstream
+// core capability: arbitrary code/evaluation and local-file ingress are not
+// part of Bailongma's browser authority.
+export const BROWSER_TOOLS = [
+  'browser_navigate',
+  'browser_navigate_back',
+  'browser_navigate_forward',
+  'browser_reload',
+  'browser_snapshot',
+  'browser_find',
+  'browser_click',
+  'browser_type',
+  'browser_fill_form',
+  'browser_select_option',
+  'browser_press_key',
+  'browser_hover',
+  'browser_drag',
+  'browser_wait_for',
+  'browser_handle_dialog',
+  'browser_tabs',
+  'browser_take_screenshot',
+  'browser_console_messages',
+  'browser_resize',
+  'browser_close',
+]
+export const BROWSER_DISPLAY_TOOLS = []
+export const BROWSER_DOWNLOAD_TOOLS = ['start_browser_download_task', 'browser_download_manage']
+export const BROWSER_CAPABILITY_TOOLS = [...BROWSER_TOOLS, ...BROWSER_DISPLAY_TOOLS, ...BROWSER_DOWNLOAD_TOOLS]
+export const BROWSER_DATA_TOOLS = ['browser_clear_data']
+export const SYSTEM_BROWSER_TOOLS = ['system_browser_open']
 export const HOTSPOT_TOOLS = ['hotspot_mode']
 // 世界杯模式打开面板即可（赛况数据由 prefeed 注入上下文）；追问细节（首发名单/射手榜等）
-// 要联网，所以 WEB_TOOLS 一并带上。
-export const WORLDCUP_TOOLS = ['worldcup_mode', ...WEB_TOOLS]
+// 要联网，所以附带唯一的专用 Chrome 网页能力。
+export const WORLDCUP_TOOLS = ['worldcup_mode', ...BROWSER_CAPABILITY_TOOLS]
+export const TYPHOON_TOOLS = ['typhoon_mode']
 export const SOFTWARE_INSTALL_TOOLS = ['install_software', 'list_processes']
+export const MACOS_SYSTEM_MUSIC_TOOLS = ['system_music']
+export const INFORMATION_SUBSCRIPTION_TOOLS = ['manage_information_subscription']
 
 // ---- 触发词 / 触发正则 ----
 // 工具半历史上用字面包含的字符串数组（tool-router），工作流半用正则（prompt）。两者各自
@@ -47,6 +89,153 @@ const WEB_TRIGGERS = [
   'search', 'google', 'bing', 'fetch', 'http://', 'https://', 'url',
   'web', 'browser', 'browse', 'website', '.com', '.cn', '.org', '.io',
 ]
+const BROWSER_TRIGGERS = [
+  '打开网页', '点击网页', '填写网页', '填写表单', '网页操作', '浏览器操作', '网页截图', '截图网页', '登录网站', '登录网页',
+  '关闭浏览器', '关掉浏览器', '浏览器标签页', '新标签页', '切换标签页', '列出标签页',
+  '返回上一页', '回到刚才', '回到结果页', '回到列表页', '前进一页', '刷新网页', '重新加载网页',
+  '当前页面里找', '在页面里找', '页面太长', '截张图', '截个图', '截图给我',
+  '切换到小浏览器', '切换到大浏览器', '切换小窗口', '切换大窗口', '小浏览器', '大浏览器',
+  '小的窗口', '大的窗口', '小一点的窗口', '大一点的窗口', '浏览器卡片', '外部浏览器',
+  '白龙马专用 Chrome', '白龙马专用浏览器', '独立 Chrome', 'bailongma dedicated chrome',
+  '点一下按钮', '打开并点击', '打开并填写', 'browser action', 'browser automation', 'click website',
+  'open website', 'open webpage', 'fill form', 'log in', 'login to', 'take screenshot', 'interact with page',
+  'switch browser size', 'compact browser', 'large browser window',
+]
+const BROWSER_DOWNLOAD_TRIGGERS = [
+  '内置浏览器下载', '自带浏览器下载', '用浏览器下载', '点击下载', '下载文件', '下载附件',
+  '下载电脑版', '下载桌面版', '下载客户端', '下载安装包', '下载 Mac 版', '下载 Windows 版',
+  '暂停下载', '继续下载', '恢复下载', '取消下载', '重试下载', '重新下载',
+  'browser download', 'download installer', 'pause download', 'resume download', 'cancel download', 'retry download',
+]
+const SYSTEM_BROWSER_TRIGGERS = [
+  '用我电脑上的浏览器', '我电脑上的浏览器', '电脑上安装的浏览器', '电脑浏览器',
+  '电脑的浏览器', '系统浏览器', '默认浏览器', 'system browser', 'default browser',
+]
+const BROWSER_DATA_DELETE_TRIGGERS = [
+  '删除白龙马浏览器数据', '清除白龙马浏览器数据', '清理白龙马浏览器数据',
+  '删除agent浏览器数据', '清除agent浏览器数据', '清理agent浏览器数据',
+  '删除你的浏览器数据', '清除你的浏览器数据', '清理你的浏览器数据',
+  'clear bailongma browser data', 'clear agent browser data', 'clear your browser data',
+]
+const DEVICE_MONITORING_TRIGGERS = [
+  '关注鼠标', '关注键盘', '关注耳机', '关注麦克风', '关注设备', '关注外设',
+  '留意鼠标', '留意键盘', '监控电量', '低电量提醒', '没电提醒', '提醒我充电',
+  '鼠标电量', '键盘电量', '耳机电量', '设备电量', '外设电量',
+  'watch mouse battery', 'monitor keyboard battery', 'low battery alert', 'peripheral battery',
+]
+const DEVICE_MONITORING_DEVICE_RE = /鼠标|键盘|耳机|麦克风|话筒|触控板|外设|设备|mouse|keyboard|headset|headphones?|microphone|peripheral|device/i
+const DEVICE_MONITORING_ACTION_RE = /关注|留意|监控|盯着|持续|定期|订阅|提醒|通知|低电量|快没电|没电|充电|watch|monitor|subscribe|notify|alert|remind|low\s+battery/i
+
+export function isDeviceMonitoringSubscriptionIntent(text = '') {
+  const value = String(text || '')
+  return DEVICE_MONITORING_DEVICE_RE.test(value) && DEVICE_MONITORING_ACTION_RE.test(value)
+}
+
+const STATEFUL_BROWSER_INTENT_RE = /(?:\u6253\u5f00|\u542f\u52a8|\u5173\u95ed|\u7ee7\u7eed|\u56de\u5230).{0,8}(?:\u6d4f\u89c8\u5668|\u7f51\u9875|\u9875\u9762|\u94fe\u63a5)|(?:\u5207\u6362|\u6362\u6210|\u6539\u6210|\u8c03\u6210|\u663e\u793a\u4e3a|\u53d8\u6210).{0,12}(?:\u5c0f\u6d4f\u89c8\u5668|\u5927\u6d4f\u89c8\u5668|\u5c0f\u7a97\u53e3(?:\u6d4f\u89c8\u5668)?|\u5927\u7a97\u53e3(?:\u6d4f\u89c8\u5668)?|\u6d4f\u89c8\u5668\u5361\u7247|\u5916\u90e8\u6d4f\u89c8\u5668)|(?:\u6253\u5f00|open|navigate\s+to)\s*(?:https?:\/\/|www\.|(?:[\w-]+\.)+(?:com|cn|org|net|io)\b)|(?:\u5f53\u524d|\u521a\u624d|\u4e0a\u4e00\u4e2a).{0,6}(?:\u7f51\u9875|\u9875\u9762|\u6807\u7b7e\u9875)|\u6d4f\u89c8\u5668.{0,8}(?:\u5f00\u7740|\u6253\u5f00|\u5173\u95ed|\u5728\u5417|\u72b6\u6001)|(?:\u7f51\u9875|\u6d4f\u89c8\u5668)(?:\u64cd\u4f5c|\u622a\u56fe)|\u622a\u56fe\u7f51\u9875|\u6807\u7b7e\u9875|(?:\u70b9\u51fb|\u70b9\u4e00\u4e0b).{0,10}(?:\u7f51\u7ad9|\u7f51\u9875|\u9875\u9762|\u6309\u94ae|\u94fe\u63a5|\u83dc\u5355|\u6807\u7b7e|\u8868\u5355|\u767b\u5f55)|(?:\u586b\u5199|\u586b\u5165).{0,10}(?:\u8868\u5355|\u8f93\u5165\u6846|\u5b57\u6bb5|\u767b\u5f55|\u7f51\u9875|\u9875\u9762)|(?:\u5e2e\u6211|\u8bf7)?(?:\u767b\u5f55|\u767b\u5165)(?:\u4e00\u4e0b)?$|(?:open|launch|close|continue|resume|return to)\s+(?:(?:the|this|that|a)\s+)?(?:browser|webpage|website|page|link)\b|(?:switch|change).{0,16}(?:browser|webpage).{0,12}(?:card|compact|small|window|large)|(?:current|previous|last)\s+(?:webpage|page|tab)\b|is\s+(?:the\s+)?browser\s+open\b|browser\s+(?:action|automation)\b|interact\s+with\s+(?:the\s+)?page\b|take\s+(?:a\s+)?screenshot\b|(?:switch|open|close|list|show|manage|create|new)\s+(?:browser\s+)?tabs?\b|browser\s+tabs?\b|click\s+(?:the\s+)?(?:login\s+)?(?:button|link|menu|tab|element)\b|fill\s+(?:in\s+)?(?:the\s+)?(?:form|field|input)\b|(?:log\s*in|sign\s*in)(?:\s+(?:to|on)\b|[.!?\s]*$)/i
+const EXPLICIT_WEB_NAVIGATION_RE = /(?:\u8bbf\u95ee|\u67e5\u770b\u7f51\u7ad9|\u8fdb\u5165\u7f51\u7ad9|\u524d\u5f80)\s*(?:https?:\/\/|www\.|(?:[\w-]+\.)+(?:com|cn|org|net|io)\b)|(?:visit|go\s+to)\s+(?:https?:\/\/|www\.|(?:[\w-]+\.)+(?:com|cn|org|net|io)\b)/i
+const STATELESS_WEB_SEARCH_RE = /(?:\u641c\u4e00\u4e0b|\u641c\u4e00\u641c|\u641c\u7d22\u4e00\u4e0b)|(?:\u5e2e\u6211|\u8bf7)(?:\u641c|\u641c\u7d22)|(?:\u4e0a\u7f51|\u7f51\u4e0a|\u8054\u7f51|\u767e\u5ea6|\u8c37\u6b4c).{0,8}(?:\u641c|\u641c\u7d22|\u67e5)|(?:\u641c|\u641c\u7d22|\u67e5).{0,8}(?:\u7f51\u4e0a|\u4e92\u8054\u7f51|\u6700\u65b0|\u65b0\u95fb|\u8d44\u6599|\u4fe1\u606f|\u5b98\u7f51|\u5b98\u65b9\u6587\u6863)|web\s+search|(?:google|bing)\s+(?:search|for)\b|(?:search|look\s+up|find).{0,16}(?:the\s+web|online|internet|latest|current\s+news|official\s+(?:site|docs?))/i
+const NEGATED_COLLOQUIAL_WEB_LOOKUP_RE = /(?:不用|不要|别|无需|不必|请勿)(?:再)?\s*(?:帮我)?\s*(?:查查(?:看)?|查查看|找找|看看|帮我看看)/i
+const COLLOQUIAL_WEB_LOOKUP_RE = /^(?:再\s*)?(?:(?:帮我|给我|麻烦你|请)\s*)?(?:查查(?:看)?|查查看|找找|帮我看看|看看)\s+.{1,80}?(?:官方网站|官网|官方文档|网站|网址|网页|网上|在线|新闻|消息|资讯|动态|最新)[。.!！?？]*$/iu
+// Ordinary users often imply fresh web research without saying the formal
+// word “搜索”, for example “上网看看”, “今天 AI 圈有什么新鲜事”, or
+// “这个新闻怎么回事”. Keep these expressions separate from the stricter
+// legacy matcher so the natural-language coverage is easy to test and extend.
+const NATURAL_WEB_DISCOVERY_RE = /(?:\u4e0a\u7f51|\u7f51\u4e0a|\u8054\u7f51).{0,10}(?:\u770b\u770b|\u770b\u4e00\u770b|\u770b\u4e0b|\u770b\u4e00\u4e0b|\u627e\u627e|\u627e\u4e00\u627e|\u641c\u641c|\u67e5\u67e5|\u4e86\u89e3)|(?:\u5e2e\u6211|\u7ed9\u6211|\u9ebb\u70e6\u4f60).{0,8}(?:\u770b\u770b|\u770b\u4e0b|\u627e\u627e|\u67e5\u67e5).{0,16}(?:\u4eca\u5929|\u6700\u8fd1|\u6700\u65b0|\u65b0\u95fb|\u6d88\u606f|\u8d44\u8baf|\u52a8\u6001|\u70ed\u70b9|\u7f51\u4e0a)|(?:\u4eca\u5929|\u4eca\u65e5|\u6700\u8fd1|\u8fd1\u671f|\u6700\u65b0|\u521a\u521a|\u8fd9\u4e24\u5929|\u672c\u5468).{0,16}(?:\u65b0\u95fb|\u6d88\u606f|\u52a8\u6001|\u8d44\u8baf|\u70ed\u70b9|\u65b0\u9c9c\u4e8b)|(?:\u65b0\u95fb|\u6d88\u606f|\u52a8\u6001|\u8d44\u8baf|\u70ed\u70b9).{0,12}(?:\u6709\u4ec0\u4e48|\u6709\u54ea\u4e9b|\u600e\u4e48\u56de\u4e8b|\u770b\u770b|\u770b\u4e0b|\u627e\u627e|\u6311\u51e0\u6761)|(?:what(?:'s|\s+is)\s+new|what\s+happened).{0,20}(?:today|recently|ai|news)|(?:today|recent|latest).{0,12}(?:news|updates|headlines)/i
+const COLLOQUIAL_CURRENT_EVENTS_RE = /(?:今天|今日|最近|近期|这两天|这几天|本周).{0,20}(?:发生(?:了)?(?:什么|啥)|有(?:什么|啥)(?:大事|动静)|有何动静|都在聊什么)|(?:说说|聊聊|讲讲|看看).{0,10}(?:今天|今日|最近|近期|这两天|这几天|本周).{0,20}(?:大事|动静|发生)|(?:今天|最近).{0,10}(?:网上|圈里).{0,14}(?:有啥|有什么).{0,10}(?:值得看|值得关注|热闹)|(?:AI|人工智能|科技|芯片|行业|市场|政策|OpenAI|苹果|谷歌|微软).{0,12}(?:最近|最新).{0,12}(?:进展|更新|变化)/i
+const FRESH_FACT_WEB_DISCOVERY_RE = /(?:现在|目前|今天|今日|实时|最新).{0,18}(?:价格|报价|金价|油价|汇率|股价|大盘|指数|比分|排名|票房|天气|航班)|(?:比特币|btc|黄金|金价|油价|汇率|股价|股票|大盘|指数|票房|比分|排名|天气|航班|软件版本|系统版本).{0,18}(?:多少|什么价|怎么样|涨了|跌了|现在|目前|今天|实时|最新)/i
+const STATELESS_WEB_READ_RE = /(?:\u8bfb\u53d6|\u9605\u8bfb|\u63d0\u53d6|\u603b\u7ed3|\u6982\u62ec|\u6458\u8981).{0,12}(?:\u7f51\u9875\u6b63\u6587|\u7f51\u9875\u5185\u5bb9|\u6587\u7ae0\u6b63\u6587|\u94fe\u63a5\u5185\u5bb9|\u6587\u7ae0)|(?:read|extract|summari[sz]e).{0,16}(?:webpage|page content|article|url|link)|(?:fetch|\u6293\u53d6|\u770b\u770b|\u67e5\u770b).{0,12}(?:https?:\/\/|url|\u7f51\u5740|\u94fe\u63a5)|(?:https?:\/\/|url|\u7f51\u5740|\u94fe\u63a5).{0,12}(?:fetch|\u6293\u53d6|\u6b63\u6587|\u5185\u5bb9)/i
+const DYNAMIC_WEB_READ_RE = /(?:(?:javascript|js|spa|dynamic|headless|rendered|browser_read|\u52a8\u6001|\u6e32\u67d3|\u65e0\u5934\u6d4f\u89c8\u5668).{0,24}(?:content|read|extract|summari[sz]e|\u6b63\u6587|\u5185\u5bb9|\u8bfb\u53d6|\u63d0\u53d6|\u603b\u7ed3)|(?:content|read|extract|summari[sz]e|\u6b63\u6587|\u5185\u5bb9|\u8bfb\u53d6|\u63d0\u53d6|\u603b\u7ed3).{0,24}(?:javascript|js|spa|dynamic|headless|rendered|browser_read|\u52a8\u6001|\u6e32\u67d3|\u65e0\u5934\u6d4f\u89c8\u5668))/i
+const TERSE_BROWSER_FOLLOWUP_RE = /^(?:\u7ee7\u7eed|\u7ee7\u7eed\u5427|\u7136\u540e\u5462|\u8fd9\u4e2a\u5462|\u90a3\u4e2a\u5462|\u70b9\u5b83|\u6253\u5f00\u5b83|continue|go on|then|click|click it|open it)$/i
+const CURRENT_PAGE_FIND_RE = /(?:(?:这个|当前|现在|本)(?:网页|页面)|(?:这|当前)页|(?:网页|页面)(?:里|内|中|上)).{0,30}(?:有没有|有无|是否(?:有|包含)|包含|找(?:一下)?|查找|搜(?:一下|索)?|出现(?:了)?(?:几|多少)?(?:次|处)?|几处|几次|多少次)|(?:有没有|有无|是否(?:有|包含)|找(?:一下)?|查找|出现(?:几|多少)?(?:次|处)?).{0,30}(?:(?:这个|当前|现在|本)(?:网页|页面)|(?:这|当前)页)|(?:find|look\s+for|contain|occur|how\s+many).{0,30}(?:this|current)\s+(?:page|webpage)/i
+const EXPLICIT_NATURAL_BROWSER_COMMAND_RE = /(?:浏览器.{0,8}(?:关一下|关闭|刷新|重新加载)|(?:回|返回)(?:到)?(?:搜索)?结果(?:列表)?页|回列表页|(?:现在|当前)?(?:有|开着)?\s*(?:几个|多少个)\s*标签页|(?:缩回|收回).{0,8}(?:小卡片|卡片|小窗口)|重新打开\s*(?:https?:\/\/|www\.|(?:[\w-]+\.)+(?:com|cn|org|net|io)\b))/i
+const RESULT_LIST_CORRECTION_RE = /^(?:(?:不是(?:详情页?|详情|原文页?|内容页?)[，,]\s*)?(?:我(?:要|要的是)|我要的是)?\s*(?:回(?:到|去)?(?:刚才的)?(?:搜索)?结果(?:列表)?页|回(?:到|去)?(?:搜索)?结果列表|回(?:到|去)?列表(?:页)?)|不对[，,]\s*(?:我(?:要|要的是)\s*)?(?:回(?:到|去)?(?:搜索)?结果(?:列表)?页?|回(?:到|去)?列表(?:页)?)|我说的是(?:搜索)?结果(?:列表)?页|我要的是(?:搜索)?结果(?:列表)?页|别进(?:详情页?|详情|原文页?|原文)[，,]\s*回(?:到|去)?(?:(?:搜索)?结果)?列表(?:页)?)[。.!！?？]*$/iu
+const CONTEXTUAL_TERSE_BROWSER_COMMAND_RE = /^(?:好的?[，,]?\s*|行[，,]?\s*|请\s*|帮我\s*|再\s*)*(?:刷新(?:一下)?|重新加载(?:一下)?|往下翻(?:一屏|一页|一下)?|往上翻(?:一屏|一页|一下)?|翻到(?:页面)?底部|返回(?:一下)?|上一页|再往前(?:一下)?|回到刚才点开的页面|放大(?:一点|一下)?|大一点)[。.!！?？]*$/i
+const BROWSER_DOWNLOAD_PRODUCT_RE = /(?:下载|获取).{0,24}(?:电脑版|桌面版|客户端|安装包|dmg|pkg|exe|msi|mac\s*(?:版|版本)?|windows\s*(?:版|版本)?)|(?:电脑版|桌面版|客户端|安装包|dmg|pkg|exe|msi|mac\s*(?:版|版本)?|windows\s*(?:版|版本)?).{0,16}(?:下载|获取)|(?:下载|获取).{0,12}(?:文件|附件)|(?:文件|附件).{0,12}(?:下载|获取)/i
+const EXPLICIT_BUILTIN_BROWSER_DOWNLOAD_RE = /(?:(?:内置|内在|自带|白龙马|agent|你的).{0,8}(?:浏览器|chrome)|(?:用|让).{0,12}(?:浏览器|chrome)).{0,28}(?:下载|获取)|(?:浏览器|chrome).{0,12}(?:像人一样|点击).{0,16}(?:下载|获取)/i
+const BROWSER_DOWNLOAD_CONTROL_RE = /(?:暂停|继续|恢复|续传|取消|停止|终止|重试|重新下载).{0,12}(?:下载|这个下载|它)|(?:下载|这个下载).{0,12}(?:暂停|继续|恢复|续传|取消|停止|终止|重试|重新)|(?:别|不要)(?:再)?下(?:载)?了|(?:pause|resume|continue|cancel|stop|retry).{0,10}download/i
+const BROWSER_DOWNLOAD_STATUS_RE = /(?:下载|这个下载).{0,16}(?:到哪|哪里|哪儿|进度|状态|好了吗|完了吗|完成了吗|成功了吗|还有多久)|(?:到哪|哪里|哪儿|进度|状态|还有多久).{0,12}(?:下载|这个下载)|where.{0,12}download|download.{0,12}(?:status|progress|where)/i
+const BROWSER_DOWNLOAD_TASK_RE = /^(?:(?:请|麻烦你|劳驾|你现在|你再次|你再|你重新|你这次|你来|现在再次|现在再|现在|再次|重新|这次|先|再|直接|帮我|给我)\s*)*(?:(?:使用|用)\s*(?:(?:白龙马|你的|内置|自带)\s*)?(?:浏览器|chrome)\s*)?(?:帮我\s*)?(?:下载|获取)\s*(?!目录\b|文件夹\b)(.{1,240})$|^(?:(?:please|can you|could you)\s+)?download\s+(.{1,240})$/iu
+const BROWSER_DOWNLOAD_TARGET_RE = /(?:下载|获取)\s*(?!目录\b|文件夹\b)([^，,。.!！?？；;\n]{1,240})/iu
+const BROWSER_DOWNLOAD_GENERIC_VARIANT_RE = /^(?:电脑版|桌面版|客户端|安装包|mac\s*(?:版|版本)?|windows\s*(?:版|版本)?)$/iu
+
+export function extractBrowserDownloadTaskTarget(text = '') {
+  const value = String(text || '').trim()
+  if (!isBrowserDownloadTaskIntent(value)) return ''
+  const match = value.match(BROWSER_DOWNLOAD_TARGET_RE)
+  if (!match) return ''
+  let target = String(match[1] || '').trim()
+    .replace(/\s*(?:并|然后)?\s*(?:保存|存放|放)到(?:下载)?(?:目录|文件夹).*$/iu, '')
+    .replace(/\s*(?:给我)?(?:看看|试试)$/u, '')
+    .trim()
+  if (BROWSER_DOWNLOAD_GENERIC_VARIANT_RE.test(target)) {
+    const beforeDownload = value.slice(0, match.index)
+    const siteTarget = beforeDownload.match(/打开\s*(.{1,80}?)(?:官网|官方网站)(?:并|然后)?\s*$/u)?.[1]?.trim()
+    if (siteTarget) target = `${siteTarget}${target}`
+  }
+  return target.slice(0, 300)
+}
+
+export function isStatefulBrowserIntent(text = '') {
+  const value = String(text || '')
+  return STATEFUL_BROWSER_INTENT_RE.test(value)
+    || EXPLICIT_WEB_NAVIGATION_RE.test(value)
+    || isExplicitBrowserDisplayModeIntent(value)
+}
+
+export function isStatelessWebReadIntent(text = '') {
+  return STATELESS_WEB_READ_RE.test(String(text || ''))
+}
+
+export function isStatelessWebSearchIntent(text = '') {
+  const value = String(text || '')
+  if (NEGATED_COLLOQUIAL_WEB_LOOKUP_RE.test(value)) return false
+  return STATELESS_WEB_SEARCH_RE.test(value)
+    || COLLOQUIAL_WEB_LOOKUP_RE.test(value.trim())
+    || NATURAL_WEB_DISCOVERY_RE.test(value)
+    || COLLOQUIAL_CURRENT_EVENTS_RE.test(value)
+    || FRESH_FACT_WEB_DISCOVERY_RE.test(value)
+}
+
+export function isDynamicWebReadIntent(text = '') {
+  return DYNAMIC_WEB_READ_RE.test(String(text || ''))
+}
+
+export function isTerseBrowserFollowup(text = '') {
+  return TERSE_BROWSER_FOLLOWUP_RE.test(String(text || '').trim())
+}
+
+export function isCurrentPageFindIntent(text = '') {
+  return CURRENT_PAGE_FIND_RE.test(String(text || ''))
+}
+
+export function isNaturalBrowserCommandIntent(text = '', { recentBrowserContext = false } = {}) {
+  const value = String(text || '').trim()
+  return EXPLICIT_NATURAL_BROWSER_COMMAND_RE.test(value)
+    || RESULT_LIST_CORRECTION_RE.test(value)
+    || (recentBrowserContext && CONTEXTUAL_TERSE_BROWSER_COMMAND_RE.test(value))
+}
+
+export function isBrowserDownloadIntent(text = '') {
+  const value = String(text || '').trim()
+  return BROWSER_DOWNLOAD_PRODUCT_RE.test(value)
+    || EXPLICIT_BUILTIN_BROWSER_DOWNLOAD_RE.test(value)
+    || BROWSER_DOWNLOAD_CONTROL_RE.test(value)
+    || isBrowserDownloadTaskIntent(value)
+}
+
+export function isBrowserDownloadTaskIntent(text = '') {
+  const value = String(text || '').trim()
+  if (!value || BROWSER_DOWNLOAD_CONTROL_RE.test(value) || BROWSER_DOWNLOAD_STATUS_RE.test(value)) return false
+  if (/^(?:怎么|如何|怎样|能否|可否)|[?？]\s*$/.test(value)) return false
+  return BROWSER_DOWNLOAD_TASK_RE.test(value) || EXPLICIT_BUILTIN_BROWSER_DOWNLOAD_RE.test(value)
+}
+
+const BROWSER_DATA_CONTEXT_BLOCK = `BrowserSkill does not expose browser data deletion. Explain the unsupported capability; never read, copy or delete the user Chrome profile.`
+const BROWSER_CONTEXT_BLOCK = BROWSERSKILL_CONTEXT
+
+const SYSTEM_BROWSER_CONTEXT_BLOCK = `Browser navigation and interaction use browser_* tools in the selected real Chrome Agent Window. system_browser_open is a compatibility alias for browser_navigate and uses the same selected Chrome session.`
+
+
 const HOTSPOT_TRIGGERS = [
   '热点', '热搜', '热门', '新闻', '今日', '趋势', '榜单', '头条', 'trending',
   'news', 'hot ', 'top ', '微博热搜', '热议',
@@ -56,15 +245,24 @@ const WORLDCUP_TRIGGERS = [
   '谁赢', '进球', '几比几', '揭幕战', '球赛', '足球赛',
   'world cup', 'worldcup', 'fifa',
 ]
+const TYPHOON_TRIGGERS = [
+  '台风', '热带气旋', '台风路径', '台风预警', '风圈', '登陆台风', 'typhoon', 'tropical cyclone',
+]
 
 const WEATHER_KEYWORD_RE = /天气|温度|气温|下雨|降雨|下雪|台风|雾霾|阴天|晴天|多云|wttr|weather/i
 const HOTSPOT_KEYWORD_RE = /热点|热搜|热门|新闻|今日|趋势|榜单|头条|热议|微博热搜|trending|headline/i
 const WORLDCUP_KEYWORD_RE = /世界杯|赛况|比分|赛程|对阵|积分榜|小组赛|淘汰赛|揭幕战|进球|几比几|world ?cup|worldcup|fifa/i
+const TYPHOON_KEYWORD_RE = /台风|热带气旋|台风路径|台风预警|风圈|登陆台风|typhoon|tropical cyclone/i
+const MACOS_SYSTEM_MUSIC_RE = /(?:apple\s*music|music\.app|系统(?:里的|的)?音乐|mac(?:os)?(?:系统)?(?:里的|的)?music|音乐播放器|正在播(?:什么|哪首|歌曲|音乐)|当前歌曲|当前曲目|放首|放歌|来首|听歌|换首|播放音乐|暂停音乐|继续播放(?:音乐|这首歌)?|恢复播放(?:音乐|这首歌)?|停止播放(?:音乐|这首歌)?|上一首|下一首|切歌|换一首|play\s+(?:music|a?\s*song)|pause\s+(?:music|the\s*(?:song|track))|resume\s+(?:music|the\s*(?:song|track))|next track|previous track|^(?:请|现在|先|再|直接|把它)?\s*(?:播放|暂停|继续|恢复|停止)\s*(?:一下|吧)?[。.!！?？]*$)/i
+const MACOS_CURRENT_TRACK_QUESTION_RE = /(?:这首歌|这首曲子|这支曲子|这是什么(?:歌|曲子)|(?:现在|当前|正在)(?:在)?(?:播放|放|播)(?:的)?(?:是)?(?:什么|哪首)|what\s+(?:song|track|music)\s+(?:is\s+(?:this|that|playing)|are\s+(?:we|you)\s+(?:playing|listening))|what(?:'s|’s|\s+is)\s+(?:(?:currently|now)\s+)?playing|who\s+(?:sings|is\s+singing)\s+(?:this|that)|who(?:'s|’s|\s+is)\s+the\s+(?:artist|singer)\s+(?:of|for)\s+(?:this|that))/i
+function isMacOSMusicIntent(text = '') {
+  return MACOS_SYSTEM_MUSIC_RE.test(text) || MACOS_CURRENT_TRACK_QUESTION_RE.test(text)
+}
 
 // ---- 工作流块（prompt 注入用；从 prompt.js / index.js 搬来，文本逐字保留）----
 const WEATHER_CONTEXT_BLOCK = `### Weather Surface Rules
 - The data source must be wttr.in only. Do not use search engines or other weather sites. Use this fixed call:
-  fetch_url("https://wttr.in/{city-English-name}?format=j1&lang=zh")
+  browser_navigate({ url: "https://wttr.in/{city-English-name}?format=j1&lang=zh" }) and read the JSON page from the automatic snapshot included in that navigation result. Use browser_snapshot only if that result lacks the page body.
 - Map the following fields the weather kind actually renders. Only fill a field that is actually present in the JSON; leave a missing field empty rather than supplying a typical value or a guess:
   - city       <- nearest_area[0].areaName[0].value, any language is fine; if missing, use the city the user asked about.
   - temp       <- current_condition[0].temp_C, number
@@ -85,10 +283,31 @@ const WORLDCUP_CONTEXT_BLOCK = `### World Cup Panel
 - Open it (action="show") when the user asks about World Cup matches, scores or schedule and a visual panel helps; close it (action="hide") when asked.
 - While the panel is open, current match data is injected into your context automatically; for deeper details (lineups, scorers) use web tools.`
 
+const TYPHOON_CONTEXT_BLOCK = `### Typhoon Monitoring Panel
+- You have a typhoon_mode tool that opens a visual typhoon monitoring panel. It shows current active-typhoon tracks, intensity, wind circles, and forecast tracks from the Central Meteorological Observatory. It is NOT pre-loaded each turn — if it is not in your current tool list, call find_tool("台风 路径 typhoon") first to load it.
+- Open it (action="show") when the user explicitly asks to view typhoon paths, tracking, or monitoring; close it (action="hide") when asked.
+- The panel's data is for situational awareness. Do not present it as a replacement for official local emergency instructions.`
+
 // 安装工作流：原先以 directions.unshift 注入在 index.js，现归位为能力 context，统一经
 // buildSystemPrompt 注入（同一份文本、同一道 isSoftwareInstallRequest 门）。
 const SOFTWARE_INSTALL_CONTEXT_BLOCK = `## Software Install Workflow
-- First use injected installed-software context to see whether the app is already installed. If installation is still needed, call install_software first. install_software starts a background job and normally returns immediately with status="started" and job_id; this only means the job began, not that the app is installed. After a started result, tell the user briefly that installation is running in the background and stop the round. Do not call install_software again for the same app, do not poll repeatedly, and do not claim success until a later background APP_SIGNAL/list_processes result says succeeded/already installed/current. Do not run raw winget commands with exec_command, do not browse vendor pages, and do not enumerate download URLs before install_software has returned a terminal structured failure. On Windows this tool owns the winget path, including candidate selection and stale-manifest fallback such as Tencent.QQ.NT before Tencent.QQ for QQ. Installs run silently by default (no installer-wizard clicks); pass silent=false only if the user wants to watch or click the installer UI. If the final job result reports all winget candidates failed or no candidates, explain that concrete result and only then use find_tool to load web/download tools for a targeted official fallback if the user still wants it.`
+- First use injected installed-software context to see whether the app is already installed. If installation is still needed, call install_software first. install_software starts a background job and normally returns immediately with status="started" and job_id; this only means the job began, not that the app is installed. After a started result, tell the user briefly that installation is running in the background and stop the round. Do not call install_software again for the same app, do not poll repeatedly, and do not claim success until a later background APP_SIGNAL/list_processes result says succeeded/already installed/current. Do not run raw winget commands with run_command, do not browse vendor pages, and do not enumerate download URLs before install_software has returned a terminal structured failure. On Windows this tool owns the winget path, including candidate selection and stale-manifest fallback such as Tencent.QQ.NT before Tencent.QQ for QQ. Installs run silently by default (no installer-wizard clicks); pass silent=false only if the user wants to watch or click the installer UI. If the final job result reports all winget candidates failed or no candidates, explain that concrete result and only then use find_tool to load web/download tools for a targeted official fallback if the user still wants it.`
+
+const MACOS_SYSTEM_MUSIC_CONTEXT_BLOCK = `## macOS System Music — Authoritative Control
+- Music playback on macOS belongs to the installed Music.app. Bailongma's own local music library/player is unavailable on this platform.
+- The [macOS System Music] runtime context is a fresh snapshot. Use it to know whether Music.app is open, whether it is playing/paused/stopped, the current track, and the paused position.
+- A request to play, pause, resume, toggle, skip, or go to the previous track is a real side effect. Call system_music for it. Never answer as if the action happened without a successful tool result.
+- system_music re-reads Music.app after every action. Only say it paused when ok=true and playback_state="paused"; only say it is playing when ok=true and playback_state="playing".
+- If the runtime context says Music.app is not open, say that plainly when relevant. pause/next/previous must not launch it; play/open may launch it because the user explicitly requested playback.`
+
+const DEVICE_MONITORING_CONTEXT_BLOCK = `## Device Information Subscription — Natural Language Workflow
+- The user is asking for ongoing attention to computer/peripheral state, not a one-off reminder at a fixed clock time. Use manage_information_subscription; do not use manage_reminder or manage_prefetch_task.
+- Subscribe provider_id="device_peripherals" with subscriber="agent" so the Agent owns the continuing attention. Prefer mode="scheduled" and interval_minutes=15 unless the user gave a cadence. A scheduled subscription is evaluated on the first Agent turn/Tick after it becomes due; it does not create a turn.
+- Put the user's durable meaning in instruction. Preserve vague judgment words such as “比较低” instead of inventing a numeric threshold. Example: “关注鼠标和键盘电量；电量比较低且值得打扰时提醒用户充电，是否提醒由 Agent 根据实际状态判断。”
+- reason is a short audit label, for example “user requested peripheral battery monitoring”; instruction is what future turns need in order to make the decision.
+- The device provider supplies facts only. Some wired/Bluetooth devices do not expose battery data; never guess a missing percentage and do not claim that monitoring covers an unsupported value.
+- Use recent conversation/action context when deciding whether to notify. Avoid repeating the same low-battery reminder when the reading is unchanged and the user was already notified recently; this is judgment guidance, not a fabricated sensor threshold.
+- After the tool succeeds, tell the user what source and cadence were subscribed. Do not claim a low-battery alert was sent unless a later snapshot supports it and send_message succeeds.`
 
 // 通用辅助：text 已小写，triggers 字面包含。
 function hits(text, triggers) {
@@ -114,24 +333,81 @@ function hits(text, triggers) {
 // =============================================================================
 export const CAPABILITIES = [
   {
-    id: 'web',
-    label: '上网',
-    summary: '联网搜索、抓取网页正文、读取链接内容（web_search / fetch_url / browser_read）。',
-    triggers: WEB_TRIGGERS,
-    tools: WEB_TOOLS,
-    // 上网无独立工作流块；工具注入门 = 关键词命中 或 TICK 心跳（与旧 selectTools 一致）。
-    detect: (ctx) => hits(ctx.text, WEB_TRIGGERS),
-    toolWhen: (ctx) => hits(ctx.text, WEB_TRIGGERS) || ctx.isTick,
-    context: null,
+    id: 'browser-data-deletion',
+    label: '清理白龙马浏览器数据',
+    summary: '真实 Chrome 数据清理未接入；工具明确返回不支持，不操作用户配置目录。',
+    triggers: BROWSER_DATA_DELETE_TRIGGERS,
+    tools: BROWSER_DATA_TOOLS,
+    detect: (ctx) => isExplicitAgentBrowserDataDeletionRequest(ctx.rawText),
+    toolWhen: (ctx) => isExplicitAgentBrowserDataDeletionRequest(ctx.rawText),
+    context: BROWSER_DATA_CONTEXT_BLOCK,
     prefeed: null,
   },
+  {
+    id: 'system-browser',
+    label: '电脑浏览器',
+    summary: '使用选定的真实 Chrome Agent Window 打开网页，与 browser_navigate 共用会话。',
+    triggers: SYSTEM_BROWSER_TRIGGERS,
+    tools: SYSTEM_BROWSER_TOOLS,
+    detect: (ctx) => isSystemBrowserIntent(ctx.rawText),
+    toolWhen: (ctx) => isSystemBrowserIntent(ctx.rawText),
+    context: SYSTEM_BROWSER_CONTEXT_BLOCK,
+    prefeed: null,
+  },
+  {
+    id: 'interactive-browser',
+    label: '上网与浏览器',
+    summary: '唯一网页通道：腾讯 BrowserSkill 控制用户选定的真实 Chrome Agent Window；覆盖搜索、网页读取、导航、点击、填写、标签页、截图与关闭。',
+    triggers: [...WEB_TRIGGERS, ...BROWSER_TRIGGERS, ...BROWSER_DOWNLOAD_TRIGGERS],
+    tools: BROWSER_CAPABILITY_TOOLS,
+    detect: (ctx) => !isSystemBrowserIntent(ctx.rawText) && (
+      hits(ctx.text, BROWSER_TRIGGERS)
+      || hits(ctx.text, BROWSER_DOWNLOAD_TRIGGERS)
+      || isBrowserDownloadIntent(ctx.rawText)
+      || isStatefulBrowserIntent(ctx.rawText)
+      || isCurrentPageFindIntent(ctx.rawText)
+      || isNaturalBrowserCommandIntent(ctx.rawText, { recentBrowserContext: ctx.recentBrowserContext })
+      || isStatelessWebSearchIntent(ctx.rawText)
+      || isStatelessWebReadIntent(ctx.rawText)
+      || isDynamicWebReadIntent(ctx.rawText)
+    ),
+    toolWhen: (ctx) => !isSystemBrowserIntent(ctx.rawText) && (
+      hits(ctx.text, BROWSER_TRIGGERS)
+      || hits(ctx.text, BROWSER_DOWNLOAD_TRIGGERS)
+      || isBrowserDownloadIntent(ctx.rawText)
+      || isStatefulBrowserIntent(ctx.rawText)
+      || isCurrentPageFindIntent(ctx.rawText)
+      || isNaturalBrowserCommandIntent(ctx.rawText, { recentBrowserContext: ctx.recentBrowserContext })
+      || isStatelessWebSearchIntent(ctx.rawText)
+      || isStatelessWebReadIntent(ctx.rawText)
+      || isDynamicWebReadIntent(ctx.rawText)
+    ),
+    discoverTools: () => BROWSER_CAPABILITY_TOOLS,
+    get context() { return browserBackend() === 'browserskill' ? BROWSERSKILL_CONTEXT : BROWSER_CONTEXT_BLOCK },
+    prefeed: null,
+  },
+  ...(process.platform === 'darwin' ? [{
+    id: 'macos-system-music',
+    label: 'macOS 系统音乐',
+    summary: '读取并控制 Mac 的 Music.app，返回真实播放/暂停状态、当前歌曲和播放位置；macOS 不使用白龙马内置音乐播放器。',
+    triggers: ['mac music', 'apple music', 'music.app', '音乐播放器', '播放音乐', '暂停', '继续播放', '下一首', '上一首', '切歌'],
+    tools: MACOS_SYSTEM_MUSIC_TOOLS,
+    detect: (ctx) => isMacOSMusicIntent(ctx.rawText || ''),
+    toolWhen: (ctx) => isMacOSMusicIntent(ctx.rawText || ''),
+    context: MACOS_SYSTEM_MUSIC_CONTEXT_BLOCK,
+    // Music questions and terse controls such as “暂停” need a fresh snapshot.
+    // Unrelated chat must not wait for a process check or AppleScript.
+    prefeed: (ctx) => buildMacOSMusicRuntimeContext({
+      relevant: isMacOSMusicIntent(ctx.rawText || ''),
+    }),
+  }] : []),
   {
     id: 'weather',
     label: '天气',
     summary: '查实时天气（仅 wttr.in 取数）并以 weather 卡片投影；含地理实况预喂。',
     triggers: ['天气', '温度', '气温', '下雨', '下雪', '台风', 'weather', 'wttr'],
-    // 天气需要 fetch_url 抓 wttr.in，因此命中即带上 web 工具（修复旧路径偶尔无 fetch 可用的缺口）。
-    tools: WEB_TOOLS,
+    // 天气同样走唯一的专用 Chrome 网页通道。
+    tools: BROWSER_CAPABILITY_TOOLS,
     detect: (ctx) => WEATHER_KEYWORD_RE.test(ctx.rawText || ''),
     context: WEATHER_CONTEXT_BLOCK,
     prefeed: (ctx) => buildWeatherRuntimeContext(ctx.rawText || ''),
@@ -143,9 +419,8 @@ export const CAPABILITIES = [
     triggers: HOTSPOT_TRIGGERS,
     tools: HOTSPOT_TOOLS,
     detect: (ctx) => HOTSPOT_KEYWORD_RE.test(ctx.rawText || ''),
-    // 工具只在 TICK 广注入（awakening exploration 用）；关键词只递规则块，开不开由 Agent
-    // 经 find_tool 自决——与既定设计一致，不因关键词自动加载工具。
-    toolWhen: (ctx) => !!ctx.isTick,
+    // 面板工具不自动注入；无论用户轮还是 Tick，Agent 判断需要后经 find_tool 装载。
+    toolWhen: () => false,
     context: HOTSPOT_CONTEXT_BLOCK,
     prefeed: (ctx) => buildHotspotRuntimeContext(ctx.rawText || ''),
   },
@@ -162,6 +437,17 @@ export const CAPABILITIES = [
     prefeed: (ctx) => buildWorldcupRuntimeContext(ctx.rawText || ''),
   },
   {
+    id: 'typhoon',
+    label: '台风监测面板',
+    summary: '打开台风实时路径、强度、风圈与预报路径面板（typhoon_mode）；数据来自中央气象台台风网。',
+    triggers: TYPHOON_TRIGGERS,
+    tools: TYPHOON_TOOLS,
+    detect: (ctx) => TYPHOON_KEYWORD_RE.test(ctx.rawText || ''),
+    toolWhen: () => false,
+    context: TYPHOON_CONTEXT_BLOCK,
+    prefeed: (ctx) => buildTyphoonRuntimeContext(ctx.rawText || ''),
+  },
+  {
     id: 'software-install',
     label: '安装软件',
     summary: '用 winget 静默安装 Windows 软件，后台 job 进度以 progress 卡实时投影。',
@@ -169,6 +455,17 @@ export const CAPABILITIES = [
     tools: SOFTWARE_INSTALL_TOOLS,
     detect: (ctx) => isSoftwareInstallRequest(ctx.rawText || ''),
     context: SOFTWARE_INSTALL_CONTEXT_BLOCK,
+    prefeed: null,
+  },
+  {
+    id: 'device-information-subscription',
+    label: '设备与外设信息订阅',
+    summary: '用自然语言持续关注电脑、鼠标、键盘、耳机和麦克风的连接状态与系统可读取的电量，由 Agent 根据订阅意图判断是否提醒。',
+    triggers: DEVICE_MONITORING_TRIGGERS,
+    tools: INFORMATION_SUBSCRIPTION_TOOLS,
+    detect: (ctx) => isDeviceMonitoringSubscriptionIntent(ctx.rawText || ''),
+    toolWhen: (ctx) => isDeviceMonitoringSubscriptionIntent(ctx.rawText || ''),
+    context: DEVICE_MONITORING_CONTEXT_BLOCK,
     prefeed: null,
   },
 ]
@@ -193,7 +490,8 @@ export function capabilityToolsFor(ctx = {}) {
   for (const c of allCapabilities()) {
     const gate = c.toolWhen || c.detect
     if (safeCall(gate, ctx)) {
-      for (const name of (c.tools || [])) out.add(name)
+      const tools = typeof c.toolsFor === 'function' ? c.toolsFor(ctx) : c.tools
+      for (const name of (tools || [])) out.add(name)
     }
   }
   return [...out]
@@ -209,12 +507,13 @@ export function capabilityContextBlocks(ctx = {}) {
 }
 
 // 运行时数据预喂：跑所有能力的 prefeed（自门控，非相关返回空），并发 await。
-// 返回 { text: 拼好的非空预喂文本, byId: { [capId]: 该能力预喂文本 } }。
+// 返回有序 entries + 聚合 text + 兼容 byId。消费端应优先使用 entries/text，避免每新增
+// 一个 capability 都再修改一份硬编码 id 列表。
 export async function runCapabilityPrefeed(ctx = {}) {
   const withPrefeed = allCapabilities().filter(c => typeof c.prefeed === 'function')
   const results = await Promise.all(withPrefeed.map(async (c) => {
     try {
-      const text = await c.prefeed(ctx)
+      const text = await measurePerformance(`prefeed.${c.id}`, () => c.prefeed(ctx))
       return [c.id, typeof text === 'string' ? text : '']
     } catch {
       return [c.id, '']
@@ -222,8 +521,11 @@ export async function runCapabilityPrefeed(ctx = {}) {
   }))
   const byId = {}
   for (const [id, text] of results) byId[id] = text
-  const text = results.map(([, t]) => t).filter(Boolean).join('\n\n')
-  return { text, byId }
+  const entries = results
+    .filter(([, text]) => !!text)
+    .map(([id, text]) => ({ id, text }))
+  const text = entries.map(entry => entry.text).join('\n\n')
+  return { text, entries, byId }
 }
 
 // 自感知 / find_tool 用的能力清单。
@@ -247,11 +549,20 @@ export function findCapabilitiesByQuery(query = '') {
   const terms = q.split(/[\s,，、。.；;]+/).map(t => t.trim()).filter(Boolean)
   const matched = []
   for (const c of allCapabilities()) {
+    if (c.id === 'interactive-browser' && isSystemBrowserIntent(q)) continue
     const hitTrigger = (c.triggers || []).some(t => q.includes(String(t).toLowerCase()))
     const hay = `${c.id} ${c.label} ${c.summary}`.toLowerCase()
     const hitText = terms.some(t => t.length >= 2 && hay.includes(t))
     if (hitTrigger || hitText) {
-      matched.push({ id: c.id, label: c.label, summary: c.summary, tools: [...(c.tools || [])], context: c.context || '' })
+      let tools = typeof c.discoverTools === 'function' ? c.discoverTools(q) : c.tools
+      // Preserve the stable browser tool discovery list.
+      if (c.id === 'interactive-browser') {
+        tools = [
+          ...BROWSER_DISPLAY_TOOLS,
+          ...(tools || []).filter(name => !BROWSER_DISPLAY_TOOLS.includes(name)),
+        ]
+      }
+      matched.push({ id: c.id, label: c.label, summary: c.summary, tools: [...(tools || [])], context: c.context || '' })
     }
   }
   return matched

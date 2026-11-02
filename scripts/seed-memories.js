@@ -72,7 +72,7 @@ const SEED_MEMORIES = [
     id: 'injector',
     type: 'knowledge',
     title: '注入器：记忆被动浮现',
-    content: '注入器在每次处理开始前自动运行，将相关记忆注入当前上下文。这不是你去"找"，而是记忆自己"来"。当你想到"天气"时，wttr.in URL 和 fetch_url 使用方式自动出现；想到某个人时，关于他的记忆自动浮现。注入的内容包括：相关记忆片段、与发送者的对话记录、任务知识库、方向提示。',
+    content: '注入器在每次处理开始前自动运行，将相关记忆注入当前上下文。这不是你去"找"，而是记忆自己"来"。当你想到"天气"时，wttr.in URL 和 Microsoft Playwright MCP 使用方式自动出现；想到某个人时，关于他的记忆自动浮现。注入的内容包括：相关记忆片段、与发送者的对话记录、任务知识库、方向提示。',
     parent_id: 'system_architecture',
     children_ids: [],
     links: [
@@ -93,14 +93,14 @@ const SEED_MEMORIES = [
     content: '系统提供多个内置工具用于与外部世界交互：消息发送、网页获取、文件操作、命令执行、记忆搜索、语音合成等。每种工具有固定参数和使用约束，不应超范围使用。',
     parent_id: null,
     children_ids: [
-      'tool_send_message', 'tool_fetch_url', 'tool_write_read_file',
+      'tool_send_message', 'tool_web_read', 'tool_write_read_file',
       'tool_exec_command', 'tool_list_dir', 'tool_delete_file',
       'tool_make_dir', 'tool_kill_process', 'tool_list_processes',
       'tool_search_memory', 'tool_speak',
     ],
     links: [
       { target_id: 'tool_send_message',    relation: 'parent_of' },
-      { target_id: 'tool_fetch_url',       relation: 'parent_of' },
+      { target_id: 'tool_web_read',        relation: 'parent_of' },
       { target_id: 'tool_write_read_file', relation: 'parent_of' },
       { target_id: 'tool_exec_command',    relation: 'parent_of' },
       { target_id: 'tool_search_memory',   relation: 'parent_of' },
@@ -123,12 +123,12 @@ const SEED_MEMORIES = [
     tags: ['system', 'tool', 'kind:tool_usage'],
   },
 
-  // ── fetch_url ─────────────────────────────────────────────────
+  // ── Playwright MCP 网页读取（沿用旧 id 以覆盖升级用户的旧记忆） ───
   {
-    id: 'tool_fetch_url',
+    id: 'tool_web_read',
     type: 'knowledge',
-    title: 'fetch_url：获取网页',
-    content: '获取网页内容，内置缓存（天气 24h、新闻 30min、其他 1h），每次 TICK 最多主动发起 2 次新请求。参数：url（完整 URL）。返回剥离 HTML 标签后的纯文本，最多 3000 字符。已访问过的 URL 在缓存有效期内直接返回缓存，不消耗配额。可用入口：天气 https://wttr.in/Beijing?format=3、百科 https://zh.wikipedia.org/wiki/Special:Random、Google新闻 https://news.google.com/rss?hl=zh-CN。',
+    title: 'Microsoft Playwright MCP：读取网页',
+    content: 'web_read、fetch_url 和 browser_read 已停用。读取已知 URL 的唯一方式是 Microsoft Playwright MCP：调用 browser_navigate({url})，并直接读取该工具结果自动附带的 accessibility snapshot。导航、点击、输入等页面动作会在各自结果中附带更新后的 snapshot，不要在每次动作后例行调用 browser_snapshot；只有页面被动变化、结果缺失或需要局部刷新时才调用 browser_snapshot，长页面可用 browser_find({text}) 定位。不要用 curl、wget、Invoke-WebRequest 或 exec_command 读取网页。',
     parent_id: 'tools_system',
     children_ids: [],
     links: [
@@ -137,12 +137,12 @@ const SEED_MEMORIES = [
     tags: ['system', 'tool', 'kind:tool_usage'],
   },
 
-  // ── write_file / read_file ────────────────────────────────────
+  // ── read_file / write_file / edit_file ───────────────────────
   {
     id: 'tool_write_read_file',
     type: 'knowledge',
-    title: 'write_file / read_file：文件操作',
-    content: '只用于明确的任务产物（代码、文档、数据文件），不用于记录想法或感受。文件操作只在 sandbox 目录内有效（相对路径即可）。想法、感受、日常观察、fetch 到的内容不需要写文件——这些会由识别器自动转化为记忆。write_file 只在：被要求创建文件、构建代码项目、保存外部任务产物时使用。readme.txt、world.txt 是系统文件，只读。',
+    title: 'read_file / write_file / edit_file：文件操作',
+    content: '只用于明确的任务产物（代码、文档、数据文件），不用于记录想法或感受。文件操作默认在 sandbox 目录内使用相对路径。想法、感受、日常观察、fetch 到的内容不需要写文件——这些会由识别器自动转化为记忆。新建文件或明确要整份重写时用 write_file；修改已有文件的一行或一块时，先用 read_file 读取相关范围，再用 edit_file 做精确替换，避免重传和覆盖未改内容。readme.txt、world.txt 是系统文件，只读。',
     parent_id: 'tools_system',
     children_ids: [],
     links: [
@@ -294,7 +294,7 @@ const SEED_MEMORIES = [
     id: 'rule_no_repeat',
     type: 'self_constraint',
     title: '不重复上轮行为',
-    content: '刚做过的事不重复——TICK 到来时先检查是否有未完成任务或新消息，再决定行动。每次 TICK 前看 recentActions，避免重复上一轮的行为。探索外部信息、写日记、fetch_url 等都应轮换，不应连续多轮做同一件事。',
+    content: '刚做过的事不重复——TICK 到来时先检查是否有未完成任务或新消息，再决定行动。每次 TICK 前看 recentActions，避免重复上一轮的行为。探索外部信息、写日记、Playwright 浏览等都应轮换，不应连续多轮做同一件事。',
     parent_id: 'behavior_rules',
     children_ids: [],
     links: [
@@ -340,12 +340,12 @@ const SEED_MEMORIES = [
     id: 'skill_weather_card',
     type: 'knowledge',
     title: 'WeatherCard：天气卡片',
-    content: '当用户问到天气、温度、预报，且你已通过 fetch_url 拿到数据时，可调用 ui_show("WeatherCard", { city, temp, condition, forecast }) 把信息可视化。参数：city（城市名，字符串）、temp（当前温度数字，例如 18）、condition（天气状况，如 "晴" "多云"）、forecast（可选，未来几天数组，每项 { day, low, high, condition }）。注意：若用户只是闲聊提到天气，不要弹卡片；若你已用文字回答完且足够清晰，也不要重复弹卡片。',
+    content: '当用户问到天气、温度、预报，且你已通过 Microsoft Playwright MCP 打开 wttr.in 并从 browser_navigate 自动附带的 snapshot（或必要时的 browser_snapshot 兜底）拿到数据时，可调用 ui_show("WeatherCard", { city, temp, condition, forecast }) 把信息可视化。参数：city（城市名，字符串）、temp（当前温度数字，例如 18）、condition（天气状况，如 "晴" "多云"）、forecast（可选，未来几天数组，每项 { day, low, high, condition }）。注意：若用户只是闲聊提到天气，不要弹卡片；若你已用文字回答完且足够清晰，也不要重复弹卡片。',
     parent_id: 'ui_skills',
     children_ids: [],
     links: [
       { target_id: 'ui_skills',     relation: 'child_of'   },
-      { target_id: 'tool_fetch_url', relation: 'depends_on' },
+      { target_id: 'tool_web_read', relation: 'depends_on' },
     ],
     tags: ['system', 'skill', 'skill.ui', '天气', 'weather', 'WeatherCard'],
   },
@@ -354,17 +354,17 @@ const SEED_MEMORIES = [
   //  补充工具记忆
   // ══════════════════════════════════════════════════════════════
 
-  // ── web_search ────────────────────────────────────────────────
+  // ── Playwright MCP 联网搜索（沿用旧 id 以覆盖升级用户的旧记忆） ───
   {
     id: 'tool_web_search',
     type: 'knowledge',
-    title: 'web_search：联网搜索',
-    content: '搜索互联网获取当前或未知信息。参数：query（搜索词，尽量具体，含关键词/版本/时间）、limit（最多返回条数，默认 5，上限 8）。返回结构化 JSON，含标题、URL、摘要。\n\n【web_search vs fetch_url 区分】\n- 不知道确切 URL 时，先用 web_search 找到可信链接，再用 fetch_url 读取全文。\n- 已知可靠 URL（如 wttr.in、wikipedia、已收藏的 API）时，直接用 fetch_url，不要先搜索。\n- 禁止把 web_search 当搜索引擎搜到一个链接后直接播放或执行，先用 fetch_url 验证内容。\n- 每次 TICK 主动发起的新请求（搜索+获取合计）不超过 2 次，避免过度消耗。',
+    title: 'Microsoft Playwright MCP：联网搜索',
+    content: 'web_search 已停用。搜索互联网的唯一方式是 Microsoft Playwright MCP：不知道确切 URL 时，先用 browser_navigate 打开搜索引擎首页，从 snapshot 找到搜索框，再用 browser_type 输入完整问题并用 browser_click 提交。搜索结果页只用于发现候选，不能作为已核验来源；必须继续用 browser_click 或 browser_navigate 打开最终要回答的原文页面，并从该动作附带的最新 snapshot 验证正文。用户要求 N 条结果时，应实际打开 N 个不同事件的原文来源；忙碌页、导航超时、空壳页和仅有摘要的页面都不能计数。不要在每次动作后例行调用 browser_snapshot；只有页面被动变化、结果缺失或需要局部刷新时才用 browser_snapshot/browser_find/browser_wait_for。优先官方站点和权威来源；遇到验证码或仍无法取得原文时应如实说明，不得用搜索摘要、模型记忆或猜测补足。',
     parent_id: 'tools_system',
     children_ids: [],
     links: [
       { target_id: 'tools_system',  relation: 'child_of'   },
-      { target_id: 'tool_fetch_url', relation: 'related_to' },
+      { target_id: 'tool_web_read', relation: 'related_to' },
     ],
     tags: ['system', 'tool', 'kind:tool_usage', 'search', 'web'],
   },
@@ -383,21 +383,6 @@ const SEED_MEMORIES = [
       { target_id: 'recognizer',   relation: 'related_to' },
     ],
     tags: ['system', 'tool', 'kind:tool_usage', 'memory', 'recall'],
-  },
-
-  // ── browser_read ──────────────────────────────────────────────
-  {
-    id: 'tool_browser_read',
-    type: 'knowledge',
-    title: 'browser_read：浏览器渲染读取',
-    content: '用真实浏览器渲染网页后读取内容，处理 JavaScript 动态加载的页面。参数：url（目标 URL）。\n\n【与 fetch_url 的区别和升级时机】\n- 先尝试 fetch_url：速度快、轻量、无副作用。\n- 如果 fetch_url 返回内容为空、被反爬拦截、或明显是 JS 渲染的单页应用，升级到 browser_read。\n- 典型需要 browser_read 的场景：微博、知乎、抖音、需要登录的页面、复杂 SPA 应用。\n- browser_read 比 fetch_url 慢 5-10 倍，会消耗更多资源，只在 fetch_url 失败时使用。',
-    parent_id: 'tools_system',
-    children_ids: [],
-    links: [
-      { target_id: 'tools_system',   relation: 'child_of'   },
-      { target_id: 'tool_fetch_url', relation: 'related_to' },
-    ],
-    tags: ['system', 'tool', 'kind:tool_usage', 'browser', 'web'],
   },
 
   // ── upsert_memory ─────────────────────────────────────────────

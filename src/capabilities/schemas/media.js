@@ -111,6 +111,25 @@ Music mode rules:
     }
   },
 
+  system_music: {
+    type: 'function',
+    function: {
+      name: 'system_music',
+      description: 'Read and control the macOS Music.app player. Every mutating action returns a freshly verified playback state and current-track metadata. Use status to inspect; use pause/play/toggle/next/previous/open for real system playback changes. Never claim that playback changed unless this tool returns ok=true with the expected playback_state.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'open', 'play', 'pause', 'toggle', 'next', 'previous'],
+            description: 'Playback action. status is read-only; pause/play and track navigation control Music.app and verify the resulting state.'
+          }
+        },
+        required: ['action']
+      }
+    }
+  },
+
   music: {
     type: 'function',
     function: {
@@ -119,7 +138,7 @@ Music mode rules:
 Supported actions:
   - list: list all tracks in the library, including id, title, artist, and file_path.
   - search: search by song title or artist.
-  - download: download a song as mp3 and add it to the library. PREFERRED: pass query="song artist" (or title/artist) and let the tool handle it: it scans/reuses existing local files, resolves YouTube/Bilibili direct video links, tries platform search fallbacks, and prepares/refreshes yt-dlp when needed. Do NOT use web_search, fetch_url, or exec_command to manually hunt links after this tool fails; call music(download) with a better query/title/artist instead, or ask the user for a local file/direct audio URL. Optionally set platform="youtube"|"bilibili" (use bilibili for CN users). Pass url= only when you already have a confirmed video page URL. Lyrics are fetched automatically when possible.
+  - download: download a song as mp3 and add it to the library. PREFERRED: pass query="song artist" (or title/artist) and let the tool handle it: it scans/reuses existing local files, resolves YouTube/Bilibili direct video links, tries platform search fallbacks, and prepares/refreshes yt-dlp when needed. Do NOT manually hunt links after this tool fails; call music(download) with a better query/title/artist instead, or ask the user for a local file/direct audio URL. Optionally set platform="youtube"|"bilibili" (use bilibili for CN users). Pass url= only when you already have a confirmed video page URL. Lyrics are fetched automatically when possible.
   - add: add an existing local audio file, such as mp3/flac/wav/aac, to the library.
   - scan: scan the music directory and add all audio files in batch.
   - get_lyrics: fetch LRC lyrics from lrclib.net and save them to the library. Requires title + artist.
@@ -143,4 +162,16 @@ To play music, use media_mode with mode=music and src=file_path to show the reco
       }
     }
   },
+}
+
+// macOS delegates music playback to the system Music.app. Keep Bailongma's
+// local library/player available on Windows and Linux, but make it impossible
+// for a macOS model turn to select or discover that competing implementation.
+if (process.platform === 'darwin') {
+  delete mediaSchemas.music
+  mediaSchemas.media_mode.function.description = `Control the brain-ui video, camera, and image stages. On macOS, music playback is owned by Music.app and must use system_music; Bailongma's local music player is unavailable.`
+  mediaSchemas.media_mode.function.parameters.properties.mode.enum = ['video', 'camera', 'image']
+  mediaSchemas.media_mode.function.parameters.properties.mode.description = 'video=right-side video mode; camera=right-side camera video; image=left-side image mode. Use system_music for macOS Music.app.'
+} else {
+  delete mediaSchemas.system_music
 }

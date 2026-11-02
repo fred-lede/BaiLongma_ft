@@ -1,8 +1,8 @@
 // 回合上下文追踪器（Turn Trace）
 //
 // 目的：诊断"agent 把自己说的话和用户说的话搞混"这类**生成层**问题。要看清根因，必须能
-// 还原模型每一轮实际看到的 messages[]（含每条消息的 role）以及它的思考过程（reasoning_content /
-// <think> / 正文 / 工具调用）。本模块就是这条取证通道：callLLM 在每个 turn 把这些原样记下来，
+// 还原模型每一轮实际看到的协议上下文以及它的思考、正文与工具调用。
+// 本模块就是这条取证通道：callLLM 在每个 turn 把这些原样记下来，
 // 后台页面 /turn-trace 逐回合回放。
 //
 // 设计要点：
@@ -37,13 +37,25 @@ function safeParseArgs(raw) {
   try { return JSON.parse(raw) } catch { return { __raw: String(raw) } }
 }
 
+function responseItemText(value) {
+  if (typeof value === 'string') return value
+  if (!Array.isArray(value)) return value == null ? '' : String(value)
+  return value
+    .map(part => typeof part === 'string' ? part : (part?.text || part?.content || ''))
+    .filter(Boolean)
+    .join('')
+}
+
 // 把一条原始 message 转成可序列化、带上限的快照。保留 role 与原文（role 错配正是要查的东西）。
 function snapshotMessage(m) {
   if (!m || typeof m !== 'object') return { role: 'unknown', content: '' }
-  const out = { role: m.role || 'unknown' }
+  const out = { role: m.role || m.type || 'unknown' }
+  if (m.type) out.type = m.type
+  if (m.id) out.id = m.id
+  if (m.call_id) out.call_id = m.call_id
   if (typeof m.name === 'string') out.name = m.name
   if (m.tool_call_id) out.tool_call_id = m.tool_call_id
-  const { text, truncated } = capText(m.content || '')
+  const { text, truncated } = capText(responseItemText(m.content))
   out.content = text
   if (truncated) out.truncated = truncated
   if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
@@ -53,13 +65,42 @@ function snapshotMessage(m) {
     }))
   }
   if (m.reasoning_content) out.reasoning_content = capText(m.reasoning_content).text
+  if (m.type === 'function_call') {
+    out.tool_calls = [{ name: m.name || '?', args: safeParseArgs(m.arguments) }]
+  }
+  if (m.type === 'function_call_output') out.content = capText(m.output || '').text
+  if (m.type === 'reasoning') {
+    out.reasoning_content = [m.content, m.summary]
+      .flat()
+      .filter(Boolean)
+      .map(part => part?.text || '')
+      .join('')
+  }
   return out
 }
 
 function sanitizeMeta(meta = {}) {
   const pick = (v, n = 200) => (v == null ? null : String(v).slice(0, n))
+  const count = (value, max = 10_000_000) => {
+    const number = Number(value)
+    return Number.isFinite(number) ? Math.max(0, Math.min(max, number)) : 0
+  }
+  const informationContext = meta.informationContext && typeof meta.informationContext === 'object'
+    ? meta.informationContext
+    : (meta.informationContextShadow && typeof meta.informationContextShadow === 'object'
+        ? meta.informationContextShadow
+        : null)
+  const numericMap = value => Object.fromEntries(
+    Object.entries(value && typeof value === 'object' ? value : {})
+      .slice(0, 30)
+      .map(([key, valueCount]) => [pick(key, 80), count(valueCount)]),
+  )
   return {
+    performanceId: pick(meta.performanceId, 80),
     label: pick(meta.label, 60) || 'turn',
+    provider: pick(meta.provider, 80),
+    model: pick(meta.model, 120),
+    apiFormat: pick(meta.apiFormat, 40),
     channel: pick(meta.channel, 40),
     fromId: pick(meta.fromId, 80),
     targetId: pick(meta.targetId, 80),
@@ -67,6 +108,53 @@ function sanitizeMeta(meta = {}) {
     silentSignal: !!meta.silentSignal,
     localReply: !!meta.localReply,
     mustReply: !!meta.mustReply,
+    outputContract: pick(meta.outputContract, 40),
+    informationContext: informationContext
+      ? {
+          mode: pick(informationContext.mode, 40),
+          frameId: pick(informationContext.frameId, 80),
+          triggerEventId: pick(informationContext.triggerEventId, 128),
+          subscriberType: pick(informationContext.subscriberType, 40),
+          subscriberId: pick(informationContext.subscriberId, 160),
+          candidateCount: count(informationContext.candidateCount),
+          selectedUserInputCount: count(informationContext.selectedUserInputCount),
+          selectedContextCount: count(informationContext.selectedContextCount),
+          droppedCount: count(informationContext.droppedCount),
+          contextChars: count(informationContext.contextChars),
+          maxContextChars: count(informationContext.maxContextChars),
+          contextHash: pick(informationContext.contextHash, 80),
+          selectedBySemanticKind: numericMap(informationContext.selectedBySemanticKind),
+          legacyComponentCount: count(informationContext.legacyComponentCount),
+          legacyContextChars: count(informationContext.legacyContextChars),
+          legacyCharsByComponent: numericMap(informationContext.legacyCharsByComponent),
+          legacyCoveredComponentCount: count(informationContext.legacyCoveredComponentCount),
+          legacyUncoveredComponentCount: count(informationContext.legacyUncoveredComponentCount),
+          legacyCoveredChars: count(informationContext.legacyCoveredChars),
+          legacyUncoveredChars: count(informationContext.legacyUncoveredChars),
+          legacyCoveragePermille: count(informationContext.legacyCoveragePermille),
+          sourceToLegacyCharRatioPermille: count(informationContext.sourceToLegacyCharRatioPermille),
+          legacyCoverageByComponent: numericMap(informationContext.legacyCoverageByComponent),
+          renderDomainCount: count(informationContext.renderDomainCount),
+          suppressedLegacyComponentCount: count(informationContext.suppressedLegacyComponentCount),
+          parityDomainCount: count(informationContext.parityDomainCount),
+          parityPassedDomainCount: count(informationContext.parityPassedDomainCount),
+          parityFailedDomainCount: count(informationContext.parityFailedDomainCount),
+          parityByDomain: numericMap(informationContext.parityByDomain),
+          parityExpectedRecordsByDomain: numericMap(informationContext.parityExpectedRecordsByDomain),
+          parityActualRecordsByDomain: numericMap(informationContext.parityActualRecordsByDomain),
+          sourceCount: count(informationContext.sourceCount),
+          succeededSourceCount: count(informationContext.succeededSourceCount),
+          failedSourceCount: count(informationContext.failedSourceCount),
+          truncatedSourceCount: count(informationContext.truncatedSourceCount),
+          truncatedItemCount: count(informationContext.truncatedItemCount),
+          itemCount: count(informationContext.itemCount),
+          sourceItemsByDomain: numericMap(informationContext.sourceItemsByDomain),
+          selectedSourceItemsByDomain: numericMap(informationContext.selectedSourceItemsByDomain),
+          sourceItemsById: numericMap(informationContext.sourceItemsById),
+          sourceTruncatedItemsById: numericMap(informationContext.sourceTruncatedItemsById),
+          sourceLatencyMsById: numericMap(informationContext.sourceLatencyMsById),
+        }
+      : null,
     tools: Array.isArray(meta.tools) ? meta.tools.slice(0, 80) : [],
   }
 }
@@ -169,7 +257,7 @@ function summarize(t) {
     if (t.rounds[i].content) { preview = t.rounds[i].content; break }
   }
   if (!preview) preview = t.meta?.userMessage || ''
-  const roleRibbon = (t.messages || []).map(m => (m.role || '?')[0].toUpperCase()).join('')
+  const roleRibbon = (t.messages || []).map(m => (m.role || m.type || '?')[0].toUpperCase()).join('')
   return {
     id: t.id,
     seq: t.seq,

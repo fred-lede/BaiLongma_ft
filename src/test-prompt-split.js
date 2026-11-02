@@ -17,6 +17,7 @@ import { register } from 'node:module'
 register('./test-prompt-split-loader.mjs', import.meta.url)
 
 const { buildSystemPrompt, buildContextBlock, combinePromptForPreview } = await import('./prompt.js')
+const { buildAutonomousTickDirections } = await import('./runtime/tick-policy.js')
 
 function assert(cond, label) {
   if (!cond) {
@@ -55,13 +56,25 @@ const sys2 = buildSystemPrompt({
 assert(sys1 === sys2, 'system stays stable when only dynamic fields differ')
 assert(sys1.includes('Longma'), 'system contains agent name')
 assert(sys1.includes('Curious, brief'), 'system contains persona')
-assert(sys1.includes('## Top-Level Behavior Rules'), 'system contains hard floor')
+assert(sys1.includes('## Relationship Posture'), 'system contains hard floor')
+assert(sys1.includes('neither passive nor proactive by default'), 'system gives Tick posture judgment to the model')
+assert(!sys1.includes('You are passive by default'), 'system no longer imposes a passive Tick default')
 assert(sys1.includes('Progress notes are action-first'), 'system contains action-first progress note rule')
 assert(sys1.includes('harmless, reversible local display actions'), 'system tells agent to directly open harmless local display results')
 assert(!sys1.includes('round1 mem'), 'system does NOT contain dynamic memories')
 assert(!sys1.includes('round1 dir'), 'system does NOT contain dynamic directions')
 assert(!sys2.includes('do thing'), 'system does NOT contain active task content')
 assert(!sys1.includes('## Memory'), 'system does NOT contain memory section header')
+
+const codingServicePrompt = buildSystemPrompt({
+  ...baseSystemArgs,
+  userMessage: '写一个网页小游戏然后在我电脑浏览器打开',
+  currentChannel: 'TUI',
+})
+assert(codingServicePrompt.includes('## Coding Discipline'), 'coding request receives coding discipline')
+assert(codingServicePrompt.includes('## Local Service Safety'), 'coding request receives local service safety')
+assert(codingServicePrompt.includes('bind to 127.0.0.1'), 'local service block carries loopback default')
+assert(!sys1.includes('## Local Service Safety'), 'unrelated stable prompt omits local service safety')
 
 // 2) Context block varies with dynamic fields, and is wrapped in <context>.
 const ctx1 = buildContextBlock({
@@ -71,6 +84,7 @@ const ctx1 = buildContextBlock({
   hasActiveTask: true,
   task: 'do thing',
   taskKnowledge: 'know X',
+  knowledgeEvidence: '[K:demo:1] 设计规范要求保留来源页码。',
   extraContext: 'weather=22C',
   entities: [{ id: 'ID:000001', label: 'Yuanda' }],
   thoughtStack: [{ concept: 'mem-pool', line: 'first sketch' }],
@@ -85,6 +99,9 @@ assert(ctx1.includes('round1 dir'), 'context contains directions')
 assert(ctx1.includes('<task active="true">'), 'context has active task tag')
 assert(ctx1.includes('do thing'), 'context contains task body')
 assert(ctx1.includes('<task-knowledge>'), 'context has task-knowledge tag')
+assert(ctx1.includes('<knowledge-evidence>'), 'context has source-backed knowledge evidence tag')
+assert(ctx1.includes('[K:demo:1]'), 'context contains knowledge citation id')
+assert(ctx1.indexOf('<knowledge-evidence>') < ctx1.indexOf('<memories>'), 'knowledge evidence precedes autobiographical memories')
 assert(ctx1.includes('<extra>'), 'context has extra tag')
 assert(ctx1.includes('weather=22C'), 'context contains extra body')
 assert(ctx1.includes('<known-others>'), 'context has known-others tag')
@@ -108,6 +125,17 @@ assert(!sys1.includes('Sandbox Status:'), 'system does NOT contain dynamic sandb
 const justNothing = buildContextBlock({ hasActiveTask: false })
 assert(justNothing.startsWith('<context>'), 'minimal context still wrapped')
 assert(justNothing.includes('<task active="false">'), 'minimal context advertises no active task')
+assert(justNothing.includes('does not prescribe silence, activity, or communication'), 'no-task context remains behaviorally neutral')
+assert(!justNothing.includes('Default to quiet presence'), 'no-task context has no forced quiet default')
+
+const awakeningContext = buildContextBlock({ awakeningTicks: 2 })
+assert(awakeningContext.includes('not a prescribed exploration program'), 'awakening is context rather than a fixed workflow')
+assert(!awakeningContext.includes('Just go look'), 'awakening no longer forces exploration')
+assert(!awakeningContext.includes('Do not ask again'), 'awakening no longer hard-codes communication behavior')
+
+const tickContext = buildContextBlock({ directions: buildAutonomousTickDirections() })
+assert(tickContext.includes('<directions>'), 'autonomous Tick policy is carried in round-local directions')
+assert(tickContext.includes('make your own situational judgment'), 'final Tick context delegates semantic judgment to the model')
 
 // 4) Person + curiosity composition
 const ctxPerson = buildContextBlock({
@@ -140,9 +168,8 @@ assert(sys1.includes('Round-Local Context Channel'), 'system explains the <conte
 
 // =============================================================================
 // Wave 2: 场景规则段按需注入 gate
-// 默认 userMessage 为空 / 无信号位 → 8 段都不出现（除了 Platform Routing 的
-// "都不知道 → 走 CN 保守路径"分支，但 baseSystemArgs 也没传 country/timezone，
-// 它会触发该 fallback；其他 7 段不出现）。
+// 默认 userMessage 为空 / 无信号位 → 场景段都不出现。Platform Routing 即使
+// geo 缺失，也只有在当前请求确实需要选择视频/人物信息平台时才注入。
 // =============================================================================
 
 // 8.0 Neutral baseline：无 userMessage + 无信号位 → CORE 段保留、场景段不出现
@@ -154,19 +181,33 @@ assert(!sysNeutral.includes('WeChat Connection'), 'neutral input: no WeChat Conn
 assert(!sysNeutral.includes('WeChat Outbound Constraint'), 'neutral input: no WeChat Outbound block')
 assert(!sysNeutral.includes('## Focus Banner'), 'neutral input: no Focus Banner block')
 assert(!sysNeutral.includes('## Security Sandbox'), 'neutral input: no Security Sandbox block')
-// Neutral baseline 仍保留 CORE：Top-Level、Response Rules、Visual Surfaces 主段、Voice 段
-assert(sysNeutral.includes('## Top-Level Behavior Rules'), 'neutral: CORE Top-Level kept')
-assert(sysNeutral.includes('## Visual Surfaces'), 'neutral: CORE Visual Surfaces main kept')
-assert(sysNeutral.includes('## Voice Input: Spoken Brevity'), 'neutral: CORE Voice kept')
-assert(sysNeutral.includes('### Kinds & Composition'), 'neutral: CORE Kinds & Composition kept')
+// Neutral baseline 只保留真正的 CORE；视觉、语音、TICK 等场景段不再常驻。
+assert(sysNeutral.includes('## Relationship Posture'), 'neutral: CORE Relationship Posture kept')
+assert(!sysNeutral.includes('## Visual Surfaces'), 'neutral: Visual Surfaces omitted')
+assert(!sysNeutral.includes('## Voice Input: Spoken Brevity'), 'neutral: Voice rules omitted')
+assert(!sysNeutral.includes('### Kinds & Composition'), 'neutral: visual kind catalog omitted')
+assert(!sysNeutral.includes('## TICK Handling'), 'neutral: TICK rules omitted')
+assert(sysNeutral.includes('## Decision And Execution Core'), 'neutral: compact decision loop kept')
+assert(sysNeutral.includes('## Tool Usage Core'), 'neutral: compact tool rules kept')
+
+const sysVisual = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '给我展示一个进度面板' })
+assert(sysVisual.includes('## Visual Surfaces'), 'visual request: Visual Surfaces injected')
+assert(sysVisual.includes('### Kinds & Composition'), 'visual request: kind catalog injected')
+const sysVoice = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '你好', isVoiceTurn: true })
+assert(sysVoice.includes('## Voice Input: Spoken Brevity'), 'voice turn: spoken brevity injected')
+const sysTick = buildSystemPrompt({ agentName: 'Longma', persona: 'p', isTick: true })
+assert(sysTick.includes('## TICK Handling'), 'tick turn: TICK rules injected')
+assert(sysTick.includes('## Presence Sense And Spoken Proactivity'), 'tick turn: presence rules injected')
+assert(sysTick.includes('## Visual Surfaces'), 'tick turn: autonomous visual rules injected')
 
 // 8.1 Music gate
 const sysMusic = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '放首周杰伦的歌' })
-assert(sysMusic.includes('Music Mode: Highest Priority'), 'music keyword: Music Mode injected')
+assert(sysMusic.includes('Music Mode: Highest Priority') === (process.platform !== 'darwin'), 'local Music Mode follows platform ownership')
+if (process.platform === 'darwin') assert(sysMusic.includes('macOS System Music'), 'macOS music request injects Music.app rules')
 const sysMusic2 = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: 'play a song please' })
-assert(sysMusic2.includes('Music Mode: Highest Priority'), 'english "song": Music Mode injected')
+assert(sysMusic2.includes('Music Mode: Highest Priority') === (process.platform !== 'darwin'), 'english music request follows platform ownership')
 const sysMusic3 = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '换一首' })
-assert(sysMusic3.includes('Music Mode: Highest Priority'), '"换一首": Music Mode injected')
+assert(sysMusic3.includes('Music Mode: Highest Priority') === (process.platform !== 'darwin'), 'track change follows platform ownership')
 
 // 8.2 Video gate
 const sysVideo = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '帮我在B站看视频' })
@@ -220,22 +261,22 @@ const sysSb2 = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessag
 assert(sysSb2.includes('## Security Sandbox'), 'english sandbox: Security Sandbox injected')
 
 // 8.8 Platform Routing gate
-const sysPlatCN = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '你好', currentCountryCode: 'CN' })
+const sysPlatCN = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '帮我找一个视频', currentCountryCode: 'CN' })
 assert(sysPlatCN.includes('## Platform Routing'), 'CN country: Platform Routing injected')
-const sysPlatTZ = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '你好', currentTimezone: 'Asia/Shanghai' })
+const sysPlatTZ = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '查一下这个明星的资料', currentTimezone: 'Asia/Shanghai' })
 assert(sysPlatTZ.includes('## Platform Routing'), 'CN timezone: Platform Routing injected')
-const sysPlatUS = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '你好', currentCountryCode: 'US', currentTimezone: 'America/New_York' })
+const sysPlatUS = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '帮我找一个视频', currentCountryCode: 'US', currentTimezone: 'America/New_York' })
 assert(!sysPlatUS.includes('## Platform Routing'), 'US country+tz: Platform Routing NOT injected')
-// 保守 fallback：geo 都缺失 → 注入 CN 路径
-const sysPlatUnknown = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '你好' })
-assert(sysPlatUnknown.includes('## Platform Routing'), 'unknown geo: Platform Routing injected (default-to-CN)')
+// 保守 fallback 只在确实需要选平台时注入；普通聊天不再承担这段成本。
+const sysPlatUnknown = buildSystemPrompt({ agentName: 'Longma', persona: 'p', userMessage: '帮我找一个视频' })
+assert(sysPlatUnknown.includes('## Platform Routing'), 'route-relevant request with unknown geo: default-to-CN injected')
+assert(!sysNeutral.includes('## Platform Routing'), 'neutral request: Platform Routing omitted')
 
 // 8.9 CORE 永远在 —— 不论 gate 命中与否
 for (const s of [sysNeutral, sysMusic, sysVideo, sysWeather, sysWcConn, sysWcOut, sysFocus, sysSb, sysPlatCN, sysPlatUS]) {
   assert(s.includes('## Relationship Posture'), 'CORE: Relationship Posture always present')
   assert(s.includes('## Response Rules'), 'CORE: Response Rules always present')
   assert(s.includes('## Self-Sufficient Execution'), 'CORE: Self-Sufficient Execution always present')
-  assert(s.includes('## Visual Surfaces'), 'CORE: Visual Surfaces always present')
 }
 
 // 8.10 Token 节省估算：neutral baseline vs full-injection
@@ -247,7 +288,9 @@ const sysAllScenarios = buildSystemPrompt({
   hasActiveFocus: true,
   currentCountryCode: 'CN',
 })
-console.log(`\n[wave2] neutral CN-fallback length: ${sysNeutral.length} chars`)
+assert(sysNeutral.length < 26000, 'neutral prompt: stays below the 26K character budget')
+assert(sysAllScenarios.length < 36000, 'all-scenarios prompt: stays below the 36K character budget')
+console.log(`\n[wave2] neutral gated length: ${sysNeutral.length} chars`)
 console.log(`[wave2] all-scenarios injection length: ${sysAllScenarios.length} chars`)
 console.log(`[wave2] potential saving vs all-on: ${sysAllScenarios.length - sysNeutral.length} chars (~${Math.round((sysAllScenarios.length - sysNeutral.length) / 4)} tokens)`)
 

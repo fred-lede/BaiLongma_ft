@@ -41,6 +41,8 @@ data/                  本地运行数据，打包时不会带入安装包
 
 ## 运行方式
 
+建议使用 Node.js 22.12 或更高的 LTS 版本（`@electron/rebuild` 要求 Node.js ≥22.12）。`npm start`、`npm run start:backend` 和 `npm run dev` 支持 Windows、macOS 和 Linux；后端启动时会加载项目根目录中存在的 `.env`，没有该文件也可启动。
+
 先安装依赖：
 
 ```bash
@@ -52,6 +54,23 @@ npm install
 ```bash
 npm start
 ```
+
+Windows 上需要从 iPad、手机或另一台电脑访问时，可使用安全局域网脚本（依赖 Windows PowerShell 证书工具）：
+
+```bash
+npm run start:lan
+```
+
+该命令会生成长期有效的本地根证书和当前局域网地址对应的 HTTPS 服务证书，并在终端输出：
+
+- 根证书安装地址；
+- 带局域网配对口令的 HTTPS 访问地址。
+
+iPad 首次使用时，需要安装根证书描述文件，并在“设置 → 通用 → 关于本机 → 证书信任设置”中启用完全信任。配对口令通过 URL fragment 传递，页面保存后会立即从地址栏移除。语音配置仍只保存在运行 BaiLongma 的主机上，不会复制到移动设备。
+
+也可以直接在桌面端打开“设置 → 安全 → 局域网访问”。开启并重启后，页面会显示可复制的完整访问链接、根证书二维码和访问二维码；如果主机有多个局域网地址，可以在下拉框中切换。
+
+桌面窗口与局域网浏览器共用主机上的聊天数据库：新消息会实时同步，页面重新获得焦点或 SSE 重连时也会自动补齐。语音回复只在发起该次语音输入的窗口或浏览器标签页播放，其他已打开的客户端只同步文字。
 
 只启动本地后端：
 
@@ -65,7 +84,7 @@ npm run start:backend
 npm run dev
 ```
 
-需要局域网访问时，可以使用仓库里已有的启动脚本：
+Windows 上也可以用以下脚本启动局域网桌面端或后端；macOS/Linux 请使用桌面端“设置 → 安全 → 局域网访问”：
 
 ```bash
 npm run start:lan
@@ -74,7 +93,7 @@ npm run start:backend:lan
 
 ## 配置
 
-首次启动后会进入激活页，填写任意已支持 Provider 的 API Key 即可。也可以通过 `.env` 提供环境变量：
+首次启动后会进入激活页，填写已支持 Provider 的 API Key，并选择端点支持的 API 格式：Responses API 或 Chat Completions API。自定义端点也支持两种格式；Base URL 填写 API 根地址（如 `https://example.com/v1`），不用附加 `/responses` 或 `/chat/completions`。格式会随各 Provider 配置保存，旧配置继续使用 Responses。也可以通过 `.env` 提供环境变量：
 
 ```env
 LLM_PROVIDER=minimax
@@ -83,13 +102,13 @@ MINIMAX_API_KEY=your_key
 
 常用配置可以在 Brain UI 的设置页中完成：
 
-- 模型 Provider、模型、温度和 API Key。
+- 模型 Provider、API 格式、模型、温度和 API Key。修改 API 格式会先验证连接；当前工具调用链保持原连接，新设置从下一次对话回合生效。
 - 语音识别、TTS Provider、音色和凭证。
 - 社交平台连接参数。
 - 嵌入、网页搜索和安全开关。
 - Agent 名称、UI 行为和媒体相关偏好。
 
-配置会持久化到本地数据目录。敏感设置接口默认只允许本机访问；需要远程访问时应结合环境变量开启局域网访问或设置 API Token。
+配置会持久化到本地数据目录。局域网业务接口需要配对口令；浏览器通过配对链接建立短期 HttpOnly 会话，以访问聊天、实时消息和媒体。原生 API 客户端使用 `Authorization: Bearer <口令>`，并需开启局域网访问。页面和配对证书等启动资源可以匿名加载；跨源页面及 `Origin: null` 请求不能调用业务接口。
 
 ## Web 入口
 
@@ -126,7 +145,10 @@ http://127.0.0.1:3721
 | `GET` | `/settings` | 获取设置摘要 |
 | `POST` | `/activate` | 写入 Provider 配置并激活 |
 | `POST` | `/settings/model` | 切换模型 |
+| `POST` | `/settings/models` | 从提供商动态读取模型列表（区分未配置、未公开目录 API、缓存及内置兜底） |
 | `POST` | `/settings/temperature` | 调整温度 |
+| `GET` | `/settings/heartbeat` | 获取心跳开关和默认间隔 |
+| `POST` | `/settings/heartbeat` | 保存心跳开关和默认间隔 |
 | `GET` | `/settings/voice` | 获取语音识别设置 |
 | `POST` | `/settings/voice` | 保存语音识别设置 |
 | `GET` | `/settings/tts` | 获取 TTS 设置 |
@@ -401,6 +423,7 @@ TELEGRAM_BOT_TOKEN=<your-bot-token>
 - 消息进入主循环统一处理，回复按渠道路由返回 Telegram
 - 支持 SSE 事件流推送社交状态变化
 - **语音消息收发**：语音消息自动转文字（AetherMesh Whisper），回复以 TTS 语音返回。可通过 `/voice auto|on|off` 命令控制模式。需先配置 AetherMesh 语音服务。
+普通 JSON 请求体默认限制为 1 MiB，超限返回 HTTP 413。聊天 `/message` 的完整请求体限制为 30 MiB，以兼容 base64 图片；文件资源、知识导入和视频接口使用各自的有限上传上限。
 
 ## 数据与持久化
 
@@ -461,7 +484,10 @@ npm run test:relevance
 npm run test:section-gate
 npm run test:agent-skills
 npm run test:config-upgrade
+npm run test:llm-protocols
 ```
+
+`test:llm-protocols` 使用项目自带 Electron 的 Node 运行时匹配 SQLite 原生模块，在临时数据目录运行双协议、工具循环、配置和界面回归；模型请求仅连接本机模拟 SSE 服务，不调用付费 API。
 
 记忆修复和配置探测：
 
@@ -570,3 +596,7 @@ npm run publish
 ## License
 
 [MIT License](./LICENSE)
+
+## 浏览器架构
+
+网页操作统一通过腾讯 BrowserSkill 操作用户选择的真实 Chrome Agent Window。Electron 仅显示应用界面，不再内嵌网页。请在 Brain UI 的“Chrome 浏览器任务”中配置 CLI 路径、选择 Chrome 实例和接管/恢复会话。详见 [接入、能力与生命周期说明](docs/browserskill-backend.md)。

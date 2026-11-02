@@ -1,5 +1,5 @@
-import OpenAI from 'openai'
-import { config, MIMO_PROVIDER, ZHIPU_PROVIDER, getProviderModelFallbacks, shouldOmitSamplingForProviderModel, shouldSendThinkingDisabledForProviderModel, shouldUseMaxCompletionTokensForProviderModel, switchModel } from './config.js'
+import { openModelStream } from './composition/model-services.js'
+import { config, MIMO_PROVIDER, ZHIPU_PROVIDER, getProviderModelFallbacks, shouldOmitSamplingForProviderModel, switchModel } from './config.js'
 import { executeTool } from './capabilities/executor.js'
 import { getToolSchemas } from './capabilities/schemas.js'
 import { recordUsage, shouldThrottle } from './quota.js'
@@ -7,9 +7,28 @@ import { insertActionLog } from './db.js'
 import { isTerminalInternalToolRound } from './runtime/tool-protocol.js'
 import { sanitizeAssistantReplyForDelivery, createAssistantReplyStreamSanitizer } from './runtime/markers.js'
 import { beginTurn } from './runtime/turn-trace.js'
+import { getPerformanceTrace, getPerformanceStage, markPerformance, measurePerformance } from './runtime/performance-trace.js'
+import { sanitizeJsonForTransport } from './runtime/json-unicode.js'
 import { createMergedAbortSignal } from './capabilities/abort-utils.js'
 import { filterStrictEvaluationTools, isToolForbiddenInStrictEvaluation, makeStrictForbiddenToolResult } from './runtime/strict-evaluation.js'
-import { streamWriteFileArgumentPreview, streamXmlFileWriteArgumentPreview } from './write-file-preview.js'
+import {
+  detectBrowserChallenge,
+  isBrowserAccessBlockedAfterChallenge,
+  makeBrowserChallengeStoppedResult,
+  markBrowserChallengeResult,
+} from './runtime/browser-challenge-guard.js'
+import { streamWriteFileArgumentPreview } from './write-file-preview.js'
+import { formatBrowserDownloadContext } from './browser-download-context.js'
+import { getLLMProtocol } from './llm-protocol.js'
+import {
+  actionContractCompletionIssue,
+  actionContractToolCallIssue,
+  actionContractToolSucceeded,
+  browserScreenshotDeliveryMatches,
+  browserScreenshotPathFromEvidence,
+  containsUnsupportedCompletionClaim,
+  verifiedActionContractReply,
+} from './runtime/action-contract.js'
 
 // 单轮流式调用的「空闲超时」：从开始到第一个 token、以及每两个 token 之间，
 // 若超过这个时长没有任何增量到达，判定为 provider 连接卡死（连接开着却不吐字节）。
@@ -43,91 +62,73 @@ function injectFoundToolSchemas(result, toolSchemas, strictEvaluation = null, to
   } catch { /* 非 JSON 结果（如错误串）忽略 */ }
 }
 
-// 延迟创建 OpenAI 客户端：激活流程把 key 写入 config 后再调用这里，
-// 避免模块加载阶段就锁死尚未填入的 apiKey/baseURL。
-let client = null
-let clientKey = null
-function getClient() {
-  const signature = `${config.provider}|${config.baseURL}|${config.apiKey}`
-  if (client && clientKey === signature) return client
-  if (!config.apiKey) {
-    throw new Error('LLM 尚未激活，请先通过激活页填入 API Key')
-  }
-  client = new OpenAI({ apiKey: config.apiKey, baseURL: config.baseURL })
-  clientKey = signature
-  return client
+function captureModelSettings() {
+  const { provider, model, apiKey, baseURL, apiFormat, reasoningControl } = config
+  return Object.freeze({ provider, model, apiKey, baseURL, reasoningControl, apiFormat: getLLMProtocol(apiFormat).id })
 }
 
-function shouldEnableDeepSeekThinking(thinking) {
-  if (!thinking) return false
-  if (config.model === 'deepseek-chat') return false
-  return true
-}
-
-function normalizeTemperatureForProvider(temperature, model = config.model) {
+function normalizeTemperatureForProvider(temperature, model, provider) {
   if (typeof temperature !== 'number') return temperature
-  if (shouldOmitSamplingForProviderModel(config.provider, model)) return undefined
-  if (config.provider !== ZHIPU_PROVIDER) return temperature
+  if (shouldOmitSamplingForProviderModel(provider, model)) return undefined
+  if (provider !== ZHIPU_PROVIDER) return temperature
   return Math.max(0, Math.min(1, Number(temperature.toFixed(2))))
 }
 
-function buildChatCompletionRequestParams({ messages, toolSchemas = [], temperature, topP, maxTokens, thinking = true, model = config.model }) {
-  const providerTemperature = normalizeTemperatureForProvider(temperature, model)
-  const requestParams = {
-    model,
+function buildLLMRequestParams({ messages, toolSchemas = [], temperature, topP, maxTokens, thinking = true, modelSettings = captureModelSettings(), model = modelSettings.model }) {
+  const providerTemperature = normalizeTemperatureForProvider(temperature, model, modelSettings.provider)
+  return getLLMProtocol(modelSettings.apiFormat).buildRequest({
+    provider: modelSettings.provider,
+    reasoningControl: modelSettings.reasoningControl,
     messages,
+    toolSchemas,
+    temperature: providerTemperature,
+    topP,
+    maxTokens,
+    thinking,
+    model,
+    omitSampling: shouldOmitSamplingForProviderModel(modelSettings.provider, model),
     stream: true,
-  }
-  if (typeof providerTemperature === 'number') {
-    requestParams.temperature = providerTemperature
-  }
-  if (config.provider !== ZHIPU_PROVIDER) {
-    requestParams.stream_options = { include_usage: true }
-  }
-
-  if (
-    typeof topP === 'number'
-    && topP > 0
-    && config.provider !== ZHIPU_PROVIDER
-    && !shouldOmitSamplingForProviderModel(config.provider, model)
-  ) {
-    requestParams.top_p = topP
-  }
-  if (config.provider === 'deepseek') {
-    const thinkingEnabled = shouldEnableDeepSeekThinking(thinking)
-    if (thinkingEnabled) {
-      requestParams.reasoning_effort = 'high'
-      requestParams.thinking = { type: 'enabled' }
-    } else {
-      requestParams.thinking = { type: 'disabled' }
-    }
-  } else if (!thinking && shouldSendThinkingDisabledForProviderModel(config.provider, model)) {
-    requestParams.thinking = { type: 'disabled' }
-  }
-  if (maxTokens) {
-    if (shouldUseMaxCompletionTokensForProviderModel(config.provider, model)) {
-      requestParams.max_completion_tokens = maxTokens
-    } else {
-      requestParams.max_tokens = maxTokens
-    }
-  }
-  if (toolSchemas.length > 0) {
-    requestParams.tools = toolSchemas
-    requestParams.tool_choice = 'auto'
-    if (config.provider === ZHIPU_PROVIDER) requestParams.tool_stream = true
-  }
-  return requestParams
+  })
 }
 
 // 单次流式调用，返回 { content, toolCalls, aborted }
-async function streamOnce({ messages, toolSchemas, temperature, topP, maxTokens, thinking = true, signal, onStream, model = config.model }) {
-  const requestParams = buildChatCompletionRequestParams({
-    model,
-    messages,
-    toolSchemas,
-    temperature,
-    topP,
-    maxTokens,
+async function streamOnce({ messages, toolSchemas, temperature, topP, maxTokens, thinking = true, signal, onStream, modelSettings = captureModelSettings(), model = modelSettings.model, round = 0 }) {
+  const timing = getPerformanceTrace()
+  const modelAttempt = timing?.nextAttempt() || 0
+  const auxiliary = /^(prepare|context|injector|prefeed)\./.test(getPerformanceStage())
+  let fetchAttempt = 0
+  let usageAvailable = false
+  const seen = new Set()
+  const firstDelta = (kind, value) => {
+    if (!value || seen.has(kind)) return
+    seen.add(kind)
+    const meta = { modelAttempt, fetchAttempt, round, auxiliary }
+    if (!seen.has('delta')) { seen.add('delta'); timing?.mark('model.first_delta', meta) }
+    timing?.mark(`model.first_${kind}`, meta)
+  }
+  const protocol = getLLMProtocol(modelSettings.apiFormat)
+  const requestParams = measurePerformance('model.request_build', () => sanitizeJsonForTransport(
+    buildLLMRequestParams({
+      modelSettings,
+      model,
+      messages,
+      toolSchemas,
+      temperature,
+      topP,
+      maxTokens,
+      thinking,
+    }),
+    {
+      onRepair: count => console.warn(
+        `[LLM] Repaired ${count} lone UTF-16 surrogate code unit${count === 1 ? '' : 's'} before sending request`,
+      ),
+    },
+  ))
+  timing?.mark('model.request.ready', {
+    modelAttempt, round, auxiliary, messageCount: messages.length, toolCount: toolSchemas?.length || 0,
+    // This is serialized characters, not an invented token estimate.
+    messageChars: timing ? JSON.stringify(messages).length : 0,
+    toolSchemaChars: timing ? JSON.stringify(toolSchemas || []).length : 0,
     thinking,
   })
   // ── 空闲超时（连接卡死保护）──
@@ -160,140 +161,112 @@ async function streamOnce({ messages, toolSchemas, temperature, topP, maxTokens,
 
   armIdle()
 
-  let fullContent = ''
-  let fullReasoningContent = ''
-  let toolCallsMap = {}
-  let toolCallCounter = 0
   const writeFilePreviewStates = new Map()
   const writeFilePreviewSession = { cleared: false }
-  const xmlWriteFilePreviewState = { session: writeFilePreviewSession }
   let inThink = false
   let thinkDone = false
   let streamStarted = false
-  let usageTokens = 0
-  let cacheHitTokens = 0
-  let cacheMissTokens = 0
+  let emittedText = ''
+  let emittedCommentary = ''
+  let emittedReasoning = ''
   const textStreamSanitizer = createAssistantReplyStreamSanitizer()
+  let activeStreamMode = null
+  const switchStreamMode = (mode) => {
+    if (activeStreamMode === mode) return
+    if (streamStarted) onStream?.({ event: 'end' })
+    streamStarted = false
+    activeStreamMode = mode
+    onStream?.({ event: 'start', mode })
+    streamStarted = true
+  }
   const emitTextChunk = (rawText) => {
     const cleanText = textStreamSanitizer.push(rawText)
     if (!cleanText) return
-    if (!streamStarted) { onStream?.({ event: 'start', mode: 'text' }); streamStarted = true }
+    switchStreamMode('text')
     onStream?.({ event: 'chunk', text: cleanText })
   }
   const flushTextStream = () => {
     const cleanText = textStreamSanitizer.flush()
     if (!cleanText) return
-    if (!streamStarted) { onStream?.({ event: 'start', mode: 'text' }); streamStarted = true }
+    switchStreamMode('text')
     onStream?.({ event: 'chunk', text: cleanText })
   }
 
-  try {
-  // create() 也放进 try：连接建立阶段就卡死时，idle 触发 → 这里抛 AbortError → 下方 catch 转成可重试的瞬时错误。
-  const stream = await getClient().chat.completions.create(requestParams, { signal: reqController.signal })
-  for await (const chunk of stream) {
-    armIdle()  // 收到增量，重置空闲计时（正常长流式生成因此不受影响）
-    if (signal?.aborted) break
-    if (chunk.usage?.total_tokens) {
-      usageTokens = chunk.usage.total_tokens
-      cacheHitTokens = chunk.usage.prompt_cache_hit_tokens || 0
-      cacheMissTokens = chunk.usage.prompt_cache_miss_tokens || 0
-    }
-    const choice = chunk.choices?.[0]
-    if (!choice) continue
-
-    const delta = choice.delta
-
-    // 工具调用增量
-    if (delta?.tool_calls) {
-      flushTextStream()
-      if (streamStarted) {
-        onStream?.({ event: 'end' })
-        streamStarted = false
-      }
-      for (const tc of delta.tool_calls) {
-        const idx = tc.index != null ? tc.index : toolCallCounter++
-        if (!toolCallsMap[idx]) {
-          toolCallsMap[idx] = { id: tc.id || '', name: '', arguments: '' }
-        }
-        if (tc.id) toolCallsMap[idx].id = tc.id
-        if (tc.function?.name && tc.function.name !== toolCallsMap[idx].name) {
-          const wasEmpty = toolCallsMap[idx].name === ''
-          toolCallsMap[idx].name = tc.function.name
-          // 第一次拿到完整 name 时通知上层 —— 此时流文本已 end，但工具尚未执行，
-          // 没有这个信号 UI 会出现"思考动画停止 → 工具行出现"之间的死寂。
-          if (wasEmpty && toolCallsMap[idx].name) {
-            onStream?.({ event: 'tool_preparing', name: toolCallsMap[idx].name })
-          }
-        }
-        if (tc.function?.arguments) toolCallsMap[idx].arguments += tc.function.arguments
-        const previewState = writeFilePreviewStates.get(idx) || {}
-        previewState.session ||= writeFilePreviewSession
-        writeFilePreviewStates.set(idx, streamWriteFileArgumentPreview(toolCallsMap[idx], previewState))
-      }
-      continue
-    }
-
-    // DeepSeek reasoner 思考内容（独立字段，不在 content 里）
-    const reasoningText = delta?.reasoning_content || delta?.reasoningContent || delta?.reasoning
-    if (reasoningText) {
-      fullReasoningContent += reasoningText
+  const accumulator = protocol.createAccumulator({
+    onReasoningDelta: text => {
+      firstDelta('reasoning', text)
+      emittedReasoning += text
       if (!thinkDone) {
         inThink = true
-        if (!streamStarted) { onStream?.({ event: 'start', mode: 'think' }); streamStarted = true }
-        onStream?.({ event: 'chunk', text: reasoningText })
+        switchStreamMode('think')
+        onStream?.({ event: 'chunk', text })
       }
-      continue
-    }
-
-    // 文本增量
-    const text = delta?.content
-    if (!text) continue
-
-    // DeepSeek：思考流结束、进入正式回答时，先关闭 think 流
-    if (inThink && !thinkDone) {
+    },
+    onCommentaryDelta: text => {
+      firstDelta('commentary', text)
+      emittedCommentary += text
       inThink = false
       thinkDone = true
-      if (streamStarted) { onStream?.({ event: 'end' }); streamStarted = false }
-    }
-
-    fullContent += text
-    streamXmlFileWriteArgumentPreview(fullContent, xmlWriteFilePreviewState)
-
-    // 解析 <think> 标签流式推送
-    if (!thinkDone) {
-      if (!inThink && fullContent.includes('<think>')) {
-        inThink = true
-        const after = fullContent.split('<think>').slice(1).join('<think>')
-        if (after.length > 0) {
-          if (!streamStarted) { onStream?.({ event: 'start', mode: 'think' }); streamStarted = true }
-          onStream?.({ event: 'chunk', text: after })
-        }
-        continue
+      switchStreamMode('commentary')
+      onStream?.({ event: 'chunk', text })
+    },
+    onTextDelta: text => {
+      firstDelta('text', text)
+      emittedText += text
+      if (inThink && !thinkDone) {
+        inThink = false
+        thinkDone = true
+        if (streamStarted) { onStream?.({ event: 'end' }); streamStarted = false; activeStreamMode = null }
       }
-      if (inThink) {
-        if (fullContent.includes('</think>')) {
-          inThink = false
-          thinkDone = true
-          const chunkBeforeEnd = text.split('</think>')[0]
-          if (chunkBeforeEnd) onStream?.({ event: 'chunk', text: chunkBeforeEnd })
-          onStream?.({ event: 'end' })
-          streamStarted = false
-          const afterThink = fullContent.split('</think>').slice(1).join('</think>').trimStart()
-          if (afterThink) {
-            emitTextChunk(afterThink)
-          }
-        } else {
-          if (!streamStarted) { onStream?.({ event: 'start', mode: 'think' }); streamStarted = true }
-          onStream?.({ event: 'chunk', text })
-        }
-        continue
-      }
-    }
+      emitTextChunk(text)
+    },
+    onFunctionCallStarted: call => {
+      firstDelta('tool', call.name)
+      flushTextStream()
+      if (streamStarted) { onStream?.({ event: 'end' }); streamStarted = false; activeStreamMode = null }
+      if (call.name) onStream?.({ event: 'tool_preparing', name: call.name })
+    },
+    onFunctionArgumentsDelta: (call, delta) => {
+      firstDelta('tool', delta)
+      const key = call.itemId || call.id
+      const previewState = writeFilePreviewStates.get(key) || {}
+      previewState.session ||= writeFilePreviewSession
+      writeFilePreviewStates.set(key, streamWriteFileArgumentPreview(call, previewState))
+    },
+  }, { provider: modelSettings.provider, model })
+  const hasPartialOutput = partial => Boolean(
+    partial?.content
+    || partial?.reasoningContent
+    || partial?.commentaryContent
+    || partial?.outputItems?.length
+    || partial?.replay?.entries?.length
+    || partial?.toolCalls?.length,
+  )
 
-    emitTextChunk(text)
+  try {
+  // create() 也放进 try：连接建立阶段就卡死时，idle 触发 → 这里抛 AbortError → 下方 catch 转成可重试的瞬时错误。
+  const stream = await openModelStream({
+    connection: modelSettings,
+    protocol: protocol.id,
+    params: requestParams,
+    signal: reqController.signal,
+    onTiming: event => {
+      if (event.attempt) fetchAttempt = event.attempt
+      timing?.mark(`model.fetch.${event.event}`, { ...event, modelAttempt, fetchAttempt, round, auxiliary })
+    },
+  })
+  for await (const event of stream) {
+    armIdle()  // 收到增量，重置空闲计时（正常长流式生成因此不受影响）
+    if (signal?.aborted) break
+    const usage = event?.usage || event?.response?.usage
+    if (usage && typeof usage === 'object' && Object.keys(usage).length) usageAvailable = true
+    accumulator.consume(event)
   }
+  if (signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' })
 
   } catch (err) {
+    timing?.mark('model.attempt.error', { modelAttempt, fetchAttempt, round, auxiliary, aborted: signal?.aborted === true })
+    const partial = accumulator.result()
     // 空闲超时（我们自己的看门狗触发）且调用方并未中止 —— 当作瞬时错误上抛，由 streamOnceWithRetry 重试，
     // 而不是误判成"用户中止"(aborted:true) 把本轮静默放弃。
     if (idleFired && !signal?.aborted) {
@@ -301,48 +274,86 @@ async function streamOnce({ messages, toolSchemas, temperature, topP, maxTokens,
       if (streamStarted) onStream?.({ event: 'end' })
       const e = new Error(`stream idle timeout after ${STREAM_IDLE_TIMEOUT_MS / 1000}s`)
       e.code = 'ETIMEDOUT'
-      e.hadContent = fullContent.length > 0
+      e.hadContent = hasPartialOutput(partial)
       throw e
     }
     if (err.name === 'AbortError' || signal?.aborted) {
       flushTextStream()
       if (streamStarted) onStream?.({ event: 'end' })
       return {
-        content: sanitizeAssistantReplyForDelivery(fullContent),
-        reasoningContent: fullReasoningContent,
-        toolCalls: Object.values(toolCallsMap),
+        content: sanitizeAssistantReplyForDelivery(partial.content),
+        reasoningContent: partial.reasoningContent,
+        toolCalls: [],
+        outputItems: partial.outputItems,
+        replay: partial.replay,
         aborted: true
       }
     }
-    err.hadContent = fullContent.length > 0
+    err.hadContent = hasPartialOutput(partial)
     flushTextStream()
     if (streamStarted) onStream?.({ event: 'end' })
     throw err
   } finally {
     cleanupIdle()
+    timing?.mark('model.attempt.finished', { modelAttempt, fetchAttempt, round, auxiliary })
   }
 
+  const parsed = accumulator.result()
+  // Some providers emit only a completed item. Do not fabricate an earlier TTFT.
+  firstDelta('reasoning', parsed.reasoningContent)
+  firstDelta('commentary', parsed.commentaryContent)
+  firstDelta('text', parsed.content)
+  firstDelta('tool', parsed.toolCalls?.[0]?.name)
+  timing?.mark('model.usage', { modelAttempt, round, auxiliary, usageAvailable, ...parsed.usage })
+  if (!emittedReasoning && parsed.reasoningContent) {
+    if (streamStarted) onStream?.({ event: 'end' })
+    onStream?.({ event: 'start', mode: 'think' })
+    onStream?.({ event: 'chunk', text: parsed.reasoningContent })
+    onStream?.({ event: 'end' })
+    streamStarted = false
+    activeStreamMode = null
+  }
+  if (!emittedCommentary && parsed.commentaryContent) {
+    if (streamStarted) onStream?.({ event: 'end' })
+    onStream?.({ event: 'start', mode: 'commentary' })
+    onStream?.({ event: 'chunk', text: parsed.commentaryContent })
+    onStream?.({ event: 'end' })
+    streamStarted = false
+    activeStreamMode = null
+  }
+  if (!emittedText && parsed.content) emitTextChunk(parsed.content)
   flushTextStream()
   if (streamStarted) onStream?.({ event: 'end' })
-  if (usageTokens > 0) {
-    recordUsage(usageTokens)
-    const promptTotal = cacheHitTokens + cacheMissTokens
+  const streamError = protocol.streamError(parsed)
+  if (streamError && (parsed.status !== 'incomplete' || !parsed.content.trim())) {
+    timing?.mark('model.attempt.error', { modelAttempt, fetchAttempt, round, auxiliary, terminalError: true })
+    throw streamError
+  }
+  if (parsed.usage.totalTokens > 0) {
+    recordUsage(parsed.usage.totalTokens)
+    const promptTotal = parsed.usage.inputTokens
     const cacheStr = promptTotal > 0
-      ? ` (prompt cache: ${cacheHitTokens}/${promptTotal} = ${(cacheHitTokens/promptTotal*100).toFixed(1)}%)`
+      ? ` (prompt cache: ${parsed.usage.cachedTokens}/${promptTotal} = ${(parsed.usage.cachedTokens/promptTotal*100).toFixed(1)}%)`
       : ''
-    console.log(`[配额] 本轮 tokens: ${usageTokens}${cacheStr}`)
+    console.log(`[配额] 本轮 tokens: ${parsed.usage.totalTokens}${cacheStr}`)
   }
 
   return {
-    content: sanitizeAssistantReplyForDelivery(fullContent),
-    reasoningContent: fullReasoningContent,
-    toolCalls: Object.values(toolCallsMap),
-    aborted: false
+    content: sanitizeAssistantReplyForDelivery(parsed.content),
+    model,
+    reasoningContent: parsed.reasoningContent,
+    // Never execute arguments from a truncated response. A partial text answer
+    // can still be surfaced, but an incomplete side-effect request is unsafe.
+    toolCalls: parsed.status === 'incomplete' ? [] : parsed.toolCalls,
+    outputItems: parsed.outputItems,
+    replay: parsed.replay,
+    incomplete: parsed.status === 'incomplete',
+    aborted: false,
   }
 }
 
 export const __internals = {
-  buildChatCompletionRequestParams,
+  buildLLMRequestParams,
 }
 
 // 判断是否为瞬时错误（5xx / 网络抖动 / 超时），429 交给外层 setRateLimited
@@ -365,8 +376,19 @@ function isAuthenticationError(err) {
 function abortableSleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
-    const timer = setTimeout(resolve, ms)
-    const onAbort = () => { clearTimeout(timer); reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })) }
+    let settled = false
+    const cleanup = () => signal?.removeEventListener('abort', onAbort)
+    const finish = (callback) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback()
+    }
+    const timer = setTimeout(() => finish(resolve), ms)
+    const onAbort = () => finish(() => {
+      clearTimeout(timer)
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+    })
     signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
@@ -387,6 +409,7 @@ async function streamOnceWithRetry(args) {
       lastErr = err
       if (attempt < MAX_ATTEMPTS - 1) {
         const delay = BACKOFFS_MS[attempt]
+        markPerformance('model.retry', { applicationAttempt: attempt + 1, delayMs: delay })
         args.onRetry?.({
           attempt: attempt + 1,
           nextAttempt: attempt + 2,
@@ -395,28 +418,33 @@ async function streamOnceWithRetry(args) {
           error: err.message || String(err),
         })
         console.warn(`[LLM] 瞬时错误 "${(err.message || '').slice(0, 80)}"，${delay}ms 后第 ${attempt + 2} 次尝试`)
-        await abortableSleep(delay, args.signal)
+        await measurePerformance('model.retry_backoff', () => abortableSleep(delay, args.signal))
       }
     }
   }
   throw lastErr
 }
 
-// XML 格式工具调用的参数名别名映射（某些模型使用不同参数名）
+// 不同模型偶尔使用参数别名；在执行边界统一映射到工具 schema 名称。
 async function streamOnceWithModelFallback(args) {
-  if (config.provider !== MIMO_PROVIDER) return await streamOnceWithRetry(args)
+  const modelSettings = args.modelSettings || captureModelSettings()
+  args = { ...args, modelSettings }
+  if (modelSettings.provider !== MIMO_PROVIDER) return await streamOnceWithRetry(args)
 
-  const models = getProviderModelFallbacks(config.provider, args.model || config.model)
-  if (models.length <= 1) return await streamOnceWithRetry({ ...args, model: models[0] || config.model })
+  const models = getProviderModelFallbacks(modelSettings.provider, args.model || modelSettings.model)
+  if (models.length <= 1) return await streamOnceWithRetry({ ...args, model: models[0] || modelSettings.model })
 
   let lastErr
   for (let idx = 0; idx < models.length; idx++) {
     const model = models[idx]
     try {
       const result = await streamOnceWithRetry({ ...args, model })
-      if (model !== config.model) {
+      if (model !== modelSettings.model) {
         try {
-          switchModel(model)
+          // Do not overwrite settings the user changed while this turn ran.
+          if (config.provider === modelSettings.provider && config.model === modelSettings.model
+            && config.apiKey === modelSettings.apiKey && config.baseURL === modelSettings.baseURL
+            && getLLMProtocol(config.apiFormat).id === modelSettings.apiFormat) switchModel(model)
         } catch (persistErr) {
           console.warn(`[LLM] MiMo fallback model "${model}" worked but could not be saved: ${persistErr.message || persistErr}`)
         }
@@ -449,13 +477,17 @@ const PARAM_ALIASES = {
   send_message: { to: 'target_id', message: 'content', text: 'content', recipient: 'target_id' },
   read_file: { file: 'path', filename: 'path', filepath: 'path' },
   write_file: { file: 'path', filename: 'path', filepath: 'path', text: 'content', data: 'content' },
+  edit_file: { file: 'path', filename: 'path', filepath: 'path' },
   list_dir: { directory: 'path', dir: 'path', folder: 'path' },
   make_dir: { directory: 'path', dir: 'path', folder: 'path' },
   delete_file: { file: 'path', filename: 'path' },
-  exec_command: { cmd: 'command', shell: 'command', bg: 'background' },
+  run_command: { cmd: 'command', shell: 'command', bg: 'background', profile: 'mode' },
+  exec_command: { cmd: 'command', shell: 'command', bg: 'background' }, // legacy
   web_search: { q: 'query', keyword: 'query', keywords: 'query', search: 'query' },
+  web_read: { link: 'url', href: 'url', uri: 'url' },
   fetch_url: { link: 'url', href: 'url', uri: 'url' },
   browser_read: { link: 'url', href: 'url', uri: 'url' },
+  browser_navigate: { link: 'url', href: 'url', uri: 'url' },
   search_memory: { q: 'keyword', query: 'keyword', term: 'keyword' },
 }
 
@@ -471,26 +503,6 @@ function normalizeArgs(toolName, args) {
   }
   return normalized
 }
-
-// 从文本内容中解析 XML 格式的工具调用（MiniMax 有时输出 XML 而非 JSON tool_calls）
-function parseXmlToolCalls(content) {
-  const calls = []
-  const invokeRegex = /<invoke\s+name="([^"]+)">([\s\S]*?)<\/invoke>/g
-  let match
-  while ((match = invokeRegex.exec(content)) !== null) {
-    const name = match[1]
-    const body = match[2]
-    const xmlArgs = {}
-    const paramRegex = /<parameter\s+name="([^"]+)">([\s\S]*?)<\/parameter>/g
-    let param
-    while ((param = paramRegex.exec(body)) !== null) {
-      xmlArgs[param[1]] = param[2].trim()
-    }
-    calls.push({ id: `xml_${calls.length}`, name, arguments: JSON.stringify(xmlArgs), xmlArgs })
-  }
-  return calls
-}
-
 
 function formatToolArgPreview(args = {}) {
   return Object.entries(args)
@@ -510,10 +522,18 @@ function summarizeToolCall(name, args = {}) {
       return `list_dir(${args.path || args.dir || args.directory || '.'})`
     case 'web_search':
       return `web_search(${String(args.query || args.q || args.keyword || '?').slice(0, 80)})`
+    case 'web_read':
+      return `web_read(${String(args.url || args.link || args.href || '?').slice(0, 80)})`
     case 'fetch_url':
       return `fetch_url(${String(args.url || args.link || args.href || '?').slice(0, 80)})`
     case 'browser_read':
       return `browser_read(${String(args.url || args.link || args.href || '?').slice(0, 80)})`
+    case 'browser_navigate':
+      return `browser_navigate(${String(args.url || args.link || args.href || '?').slice(0, 80)})`
+    case 'browser_navigate_forward':
+      return 'browser_navigate_forward()'
+    case 'browser_reload':
+      return 'browser_reload()'
     case 'search_memory': {
       if (Array.isArray(args.keywords)) {
         return `search_memory([${args.keywords.slice(0, 4).map(k => String(k).slice(0, 20)).join(', ')}])`
@@ -538,12 +558,15 @@ function summarizeToolCall(name, args = {}) {
     }
     case 'write_file':
       return `write_file(${args.path || args.filename || args.file_path || '?'})`
+    case 'edit_file':
+      return `edit_file(${args.path || args.filename || args.file_path || '?'}, ${args.operation || 'replace'})`
     case 'delete_file':
       return `delete_file(${args.path || args.filename || args.file_path || '?'})`
     case 'make_dir':
       return `make_dir(${args.path || args.dir || args.directory || '?'})`
+    case 'run_command':
     case 'exec_command':
-      return `exec_command(${String(args.command || args.cmd || '?').slice(0, 80)})`
+      return `${name}(${String(args.command || args.cmd || '?').slice(0, 80)})`
     default: {
       const preview = formatToolArgPreview(args)
       return preview ? `${name}(${preview})` : name
@@ -556,6 +579,85 @@ function buildToolLogDetail(args = {}, result = '') {
   const resultPreview = String(result || '').replace(/\s+/g, ' ').trim().slice(0, 180)
   if (argPreview && resultPreview) return `${argPreview} | ${resultPreview}`
   return argPreview || resultPreview
+}
+
+function makeDeferredOutboundResult(args = {}, latestOutbound = null) {
+  const target = String(args.target_id || '')
+  const sent = latestOutbound
+    ? `The immediately preceding message to ${latestOutbound.targetId} was delivered at ${latestOutbound.sentAt}: “${latestOutbound.content.slice(0, 240)}”`
+    : 'A preceding outbound message in this same model response was delivered.'
+  return JSON.stringify({
+    ok: false,
+    tool: 'send_message',
+    skipped: 'outbound_reconsideration_required',
+    target_id: target,
+    reason: `${sent} This additional message was planned before that delivery result existed, so it was not sent. Read the delivered-message fact and make a fresh, context-based decision in the next step; silence is the correct choice when nothing materially changed.`,
+  })
+}
+
+const TICK_EVIDENCE_EXCLUDED_TOOLS = new Set([
+  'send_message', 'express', 'set_tick_interval', 'set_task', 'complete_task',
+  'recall_memory', 'search_memory', 'probe_memory', 'find_tool',
+  'upsert_memory', 'skip_recognition', 'skip_consolidation', 'ui_set', 'voice_retire',
+])
+
+function toolAddsTickEvidence(name, result) {
+  return !TICK_EVIDENCE_EXCLUDED_TOOLS.has(name) && !isToolFailure(result)
+}
+
+function buildTickRoundContext(tickState, toolRound) {
+  if (!tickState) return ''
+  const elapsedSeconds = Math.max(0, Math.floor((Date.now() - tickState.startedAtMs) / 1000))
+  const lines = [
+    `[outer heartbeat] TICK #${tickState.number} (${tickState.id}) is still active.`,
+    `This is internal tool-loop round ${toolRound}, not heartbeat #${toolRound}. No new scheduler heartbeat has occurred; ${elapsedSeconds}s have elapsed continuously inside this one TICK.`,
+    `Evidence revision in this TICK: ${tickState.evidenceVersion}. Tool results can be evidence, but they never create another heartbeat or make 10 seconds pass.`,
+  ]
+  if (tickState.outboundByTarget.size) {
+    lines.push('Messages already delivered in this same TICK:')
+    for (const item of tickState.outboundByTarget.values()) {
+      lines.push(`- to ${item.targetId}, tool-loop round ${item.toolRound}, evidence revision ${item.evidenceVersion}: "${item.content.slice(0, 260)}"`)
+    }
+    lines.push('Do not relabel a tool-loop round as the next heartbeat. Another message to the same recipient requires concrete new evidence after the earlier delivery; otherwise conclude silently.')
+  }
+  return lines.join('\n')
+}
+
+function makeSameTickNoEvidenceResult(args = {}, previousOutbound = null, tickState = null) {
+  const previous = previousOutbound
+    ? `A message to ${previousOutbound.targetId} was already delivered in tool-loop round ${previousOutbound.toolRound}: "${previousOutbound.content.slice(0, 240)}".`
+    : 'A message to this recipient was already delivered in the current TICK.'
+  return JSON.stringify({
+    ok: false,
+    tool: 'send_message',
+    skipped: 'same_tick_no_new_evidence',
+    target_id: String(args.target_id || ''),
+    tick_id: tickState?.id || '',
+    reason: `${previous} This is still the same outer TICK, not a later heartbeat. No qualifying new tool evidence has appeared since that delivery, so this message was not sent. End silently or first obtain and assess new evidence.`,
+  })
+}
+
+function buildPostSendNudge(outboundMessages = [], tickState = null) {
+  const latest = outboundMessages.at(-1)
+  if (!latest) {
+    return [
+      'The most recent action was a communication attempt, but no new outbound message was recorded for this turn. Read the tool result to distinguish a failed/suppressed send from an already-delivered duplicate.',
+      'If the result confirms that the complete final answer was already delivered, end the round silently.',
+      'If any delivered message promised, previewed, or announced that you would inspect, search, create, execute, change, or otherwise do something next, continue now with an available action tool or find_tool.',
+      'End only after a complete answer or a genuine terminal blocker. Do not send a duplicate or a separate closing pleasantry.',
+    ].join('\n')
+  }
+  return [
+    'Communication reality check:',
+    `You have already delivered this message to ${latest.targetId} at ${latest.sentAt}:`,
+    `“${latest.content.slice(0, 500)}”`,
+    tickState ? `This is still outer TICK #${tickState.number}; the send happened in tool-loop round ${latest.toolRound}.` : '',
+    'The successful tool result means the message was received and shown to the user. If the user has not replied, that is only a pause; do not reinterpret silence as a missed or failed delivery, and do not retry the message for that reason.',
+    'Delivery is a completed communication fact, but it is not evidence that any promised underlying work is complete.',
+    'If the delivered message was the complete final answer, end the round silently.',
+    'If it promised, previewed, or announced that you would inspect, search, create, execute, change, or otherwise do something next, continue now with an available action tool or find_tool. After real tool results arrive, provide the useful final result without repeating the progress note.',
+    'End only after a complete answer or a genuine terminal blocker. Do not send a duplicate, retry, or separate closing pleasantry.',
+  ].filter(Boolean).join('\n')
 }
 
 function shouldPersistActionLog(toolName) {
@@ -586,13 +688,66 @@ const TOOL_LOOP_LIMITS = {
   uncertaintyCheckpointCalls: 18,
 }
 
+// find_tool is the recovery path when the model knows the next action but its
+// schema is not visible. A single natural-language query is a weak signal: the
+// catalog may index the exact tool name, a Chinese action phrase, an English
+// synonym, or a broader capability label. Keep discovery alive across several
+// distinct queries instead of letting one empty result turn into a prose-only
+// "I need to ..." dead end.
+const TOOL_DISCOVERY_MAX_ATTEMPTS = 4
+const TOOL_DISCOVERY_MAX_NO_CALL_NUDGES = 4
+
+function parseFindToolResult(result) {
+  try {
+    const parsed = JSON.parse(String(result || '{}'))
+    const loaded = Array.isArray(parsed?.loaded) ? parsed.loaded.filter(Boolean) : []
+    const unavailable = Array.isArray(parsed?.unavailable) ? parsed.unavailable.filter(Boolean) : []
+    const detail = `${parsed?.error || ''} ${parsed?.note || ''}`
+    return {
+      loaded,
+      explicitUnavailable: parsed?.ok === false
+        && (unavailable.length > 0 || /schema|provider|not connected|not configured|unavailable|\u672a\u8fde\u63a5|\u672a\u914d\u7f6e|\u4e0d\u53ef\u7528/i.test(detail)),
+    }
+  } catch {
+    return { loaded: [], explicitUnavailable: false }
+  }
+}
+
+function normalizeDiscoveryQuery(query) {
+  return String(query || '').trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+export function buildToolDiscoveryRetryNudge({ attempts = 0, queries = [], duplicate = false } = {}) {
+  const tried = queries.length ? queries.map(query => `"${query}"`).join(', ') : '(none recorded)'
+  return `Tool discovery is not finished. The last find_tool search loaded no callable tool${duplicate ? ' and repeated an earlier query' : ''}. You have used ${attempts}/${TOOL_DISCOVERY_MAX_ATTEMPTS} searches. Distinct queries tried: ${tried}. Call find_tool again now with a materially different query. Use the next untried strategy: exact tool name if known; action + object; Chinese/English synonyms; or a broader capability category. Do not output a plan, apology, status sentence, or final answer. Do not repeat a previous query. If a relevant tool becomes loaded, stop searching and call it on the immediately following step.${INTERNAL_NUDGE_SUFFIX}`
+}
+
 const HIGH_RISK_TOOLS = new Set([
   'delete_file',
+  'run_command',
   'exec_command',
   'kill_process',
   'web_search',
+  'web_read',
   'fetch_url',
   'browser_read',
+  'browser_navigate',
+  'browser_navigate_back',
+  'browser_navigate_forward',
+  'browser_reload',
+  'browser_click',
+  'browser_drag',
+  'browser_type',
+  'browser_fill_form',
+  'browser_select_option',
+  'browser_press_key',
+  'browser_hover',
+  'browser_wait_for',
+  'browser_handle_dialog',
+  'browser_tabs',
+  'browser_resize',
+  'browser_close',
+  'browser_clear_data',
   'speak',
   'generate_lyrics',
   'generate_music',
@@ -619,6 +774,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   'read_file',
   'list_dir',
   'web_search',
+  'web_read',
   'fetch_url',
   'browser_read',
   'search_memory',
@@ -644,6 +800,27 @@ function isToolFailure(result) {
   return /^(错误|请求失败|执行失败|命令超时|命令执行失败|閿欒|璇锋眰澶辫触|鎵ц澶辫触|鍛戒护瓒呮椂|鍛戒护鎵ц澶辫触)/.test(text)
 }
 
+function parseToolDeliveryState(result) {
+  try {
+    const parsed = JSON.parse(String(result || '{}'))
+    return {
+      hasDelivered: typeof parsed?.delivered === 'boolean',
+      delivered: parsed?.delivered === true,
+      hasMessageSent: typeof parsed?.message_sent === 'boolean',
+      messageSent: parsed?.message_sent === true,
+      terminalDelivery: parsed?.terminal_delivery === true,
+    }
+  } catch {
+    return {
+      hasDelivered: false,
+      delivered: false,
+      hasMessageSent: false,
+      messageSent: false,
+      terminalDelivery: false,
+    }
+  }
+}
+
 function createToolLoopState() {
   return {
     totalCalls: 0,
@@ -666,24 +843,39 @@ const REPORT_CHANNEL_TOOLS = new Set(['send_message', 'express'])
 // ackSent）。只覆盖真正会让人等的工具；秒回的普通问答不在此列，避免把简单对话变啰嗦。
 const SLOW_ACK_TOOLS = new Set([
   'generate_image', 'generate_music', 'generate_lyrics',
-  'web_search', 'fetch_url', 'browser_read', 'deep_research', 'exec_command',
+  'web_search', 'web_read', 'fetch_url', 'browser_read', 'browser_navigate', 'deep_research', 'run_command', 'exec_command',
 ])
-function isSlowAckTool(name, args) {
+function isSlowAckTool(name, args, { actionContract = null } = {}) {
   if (name === 'music') return String(args?.action || '').trim() === 'download'  // 仅下载慢；search/list 秒回
+  if (name === 'browser_navigate' && actionContract?.directBrowserAction === true) return false
   return SLOW_ACK_TOOLS.has(name)
 }
-function slowAckText(name, args) {
+const NATURAL_LOOKUP_ACKS = [
+  '我查查～',
+  '稍等一下～',
+  '好的，我找找～',
+  '我查查看～',
+  '我看一下～',
+]
+let naturalLookupAckCursor = 0
+
+function nextNaturalLookupAck() {
+  const text = NATURAL_LOOKUP_ACKS[naturalLookupAckCursor % NATURAL_LOOKUP_ACKS.length]
+  naturalLookupAckCursor += 1
+  return text
+}
+
+export function slowAckText(name, args) {
   if (name === 'music') {
     const s = String(args?.title || args?.query || '').trim()
     return s ? `在找《${s}》了，稍等一下～` : '在找了，稍等一下～'
   }
   if (name === 'generate_image') return '在画了，稍等一下～'
   if (name === 'generate_music' || name === 'generate_lyrics') return '在创作了，稍等一下～'
-  if (name === 'web_search' || name === 'fetch_url' || name === 'browser_read' || name === 'deep_research') {
-    const q = String(args?.query || args?.q || args?.url || '').trim()
-    return q ? `我查一下「${q.length > 30 ? q.slice(0, 30) + '…' : q}」～` : '我查一下～'
+  if (name === 'web_search' || name === 'web_read' || name === 'fetch_url' || name === 'browser_read' || name === 'browser_navigate' || name === 'deep_research') {
+    return nextNaturalLookupAck()
   }
-  if (name === 'exec_command') return '我跑一下～'
+  if (name === 'run_command' || name === 'exec_command') return '我跑一下～'
   return '收到，我处理一下～'
 }
 
@@ -703,20 +895,20 @@ function isMediaCloser(content) {
   return s.length <= 16 && MEDIA_CLOSER_RE.test(s)     // 带歌名的短确认（"浮誇，在播了。"）
 }
 
-function getToolLoopStopReason(state, name, fingerprint) {
+function getToolLoopStopReason(state, name, fingerprint, limits = TOOL_LOOP_LIMITS) {
   const isReportChannel = REPORT_CHANNEL_TOOLS.has(name)
-  if (!isReportChannel && state.consecutiveFailures >= TOOL_LOOP_LIMITS.maxConsecutiveFailures) {
-    return `too many consecutive tool failures (${TOOL_LOOP_LIMITS.maxConsecutiveFailures})`
+  if (!isReportChannel && state.consecutiveFailures >= limits.maxConsecutiveFailures) {
+    return `too many consecutive tool failures (${limits.maxConsecutiveFailures})`
   }
   const sameFailures = state.sameFailureCounts.get(fingerprint) || 0
-  if (sameFailures >= TOOL_LOOP_LIMITS.maxSameFailures) {
+  if (sameFailures >= limits.maxSameFailures) {
     return `same failing action repeated ${sameFailures} times`
   }
-  const window = state.recentFingerprints.slice(-TOOL_LOOP_LIMITS.loopWindowSize)
-  if (!isReportChannel && window.length >= TOOL_LOOP_LIMITS.loopWindowSize) {
+  const window = state.recentFingerprints.slice(-limits.loopWindowSize)
+  if (!isReportChannel && window.length >= limits.loopWindowSize) {
     const unique = new Set(window).size
-    if (unique <= TOOL_LOOP_LIMITS.loopUniqueThreshold) {
-      return `stuck in a loop (only ${unique} unique action(s) in last ${TOOL_LOOP_LIMITS.loopWindowSize} calls)`
+    if (unique <= limits.loopUniqueThreshold) {
+      return `stuck in a loop (only ${unique} unique action(s) in last ${limits.loopWindowSize} calls)`
     }
   }
   return null
@@ -822,9 +1014,16 @@ function isCloserPattern(content) {
 //   refresh agent 的上下文"，**不**期望模型回复用户。当 silentSignal=true 时，
 //   runtime 直接拦截 send_message 调用（不让它真投递），并在工具结果里告知
 //   "本轮是 silent 系统信号，不要 send_message"，让模型从这次拒绝里学到边界。
-export async function callLLM({ systemPrompt, message, messages: inputMessages = null, temperature = 0.5, topP = 0.9, tools = [], maxTokens, thinking = true, signal, onToolCall, onToolExecute, onStream, onRetry, toolContext = {}, mustReply = false, silentSignal = false, localReply = false, _streamOnceForTest = null }) {
+export async function callLLM({ systemPrompt, message, messages: inputMessages = null, temperature = 0.5, topP = 0.9, tools = [], maxTokens, thinking = true, signal, onToolCall, onToolExecute, onStream, onRetry, onModelAccept, toolContext = {}, mustReply = false, silentSignal = false, localReply = false, toolLoopLimits = null, _streamOnceForTest = null, _executeToolForTest = null }) {
+  // A tool chain must replay to the connection and protocol that produced it.
+  // Settings changes apply to the next turn; credential revocation is still
+  // checked by the model connection before every outgoing request.
+  const modelSettings = captureModelSettings()
+  const protocol = getLLMProtocol(modelSettings.apiFormat)
+  let activeModel = modelSettings.model
   const strictEvaluation = toolContext?.strictEvaluation || null
   const toolPromptHints = toolContext?.toolPromptHints || null
+  const actionContract = toolContext?.actionContract || null
   const toolSchemas = getToolSchemas(filterStrictEvaluationTools(tools, strictEvaluation), { toolPromptHints })
 
   // 本地渠道（语音 / TUI）下纯文本即回复：模型直接产出 text 就算回复，runtime 协议兜底会替它
@@ -836,12 +1035,39 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
     ? 'give the user your final reply now as plain text — in this local channel your message text reaches the user directly (and is spoken aloud on voice), you do NOT need to call send_message'
     : 'call send_message now to deliver your final reply to the user'
 
+  // Only a user-authored turn has a plain-text reply body by protocol. During a
+  // heartbeat, ordinary text is private working output; the model must call
+  // send_message when it independently decides to communicate. Do not infer
+  // external intent from heartbeat prose or manufacture a fallback send.
+  const allowPlainTextFallback = Boolean(mustReply && toolContext?.outputContract !== 'explicit_send_only')
+  const runTool = _executeToolForTest || executeTool
+  const loopLimits = { ...TOOL_LOOP_LIMITS }
+  if (toolLoopLimits && typeof toolLoopLimits === 'object') {
+    for (const key of Object.keys(loopLimits)) {
+      const value = Number(toolLoopLimits[key])
+      if (Number.isFinite(value) && value > 0) loopLimits[key] = Math.max(1, Math.floor(value))
+    }
+  }
+  const tickState = toolContext?.tickContext
+    ? {
+        id: String(toolContext.tickContext.id || 'tick'),
+        number: Number(toolContext.tickContext.number) || 0,
+        startedAtMs: Number(toolContext.tickContext.startedAtMs) || Date.now(),
+        evidenceVersion: 0,
+        outboundByTarget: new Map(),
+      }
+    : null
+
   const messages = Array.isArray(inputMessages) && inputMessages.length > 0
     ? inputMessages.map(item => ({ ...item }))
     : [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: message }
       ]
+  const initialBrowserDownloadContext = formatBrowserDownloadContext()
+  let lastBrowserDownloadContext = messages.some(item => (
+    typeof item?.content === 'string' && item.content.includes(initialBrowserDownloadContext)
+  )) ? initialBrowserDownloadContext : ''
 
   if (shouldThrottle()) {
     console.log('[配额] 用量超过 95%，跳过本次调用')
@@ -850,17 +1076,25 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
 
   // 回合上下文追踪：把本 turn 每一轮模型看到的 messages[] 与思考/输出原样记下，供 /turn-trace
   // 后台逐回合回放（专为排查"agent 把自己的话和用户的话搞混"这类生成层问题）。永不影响主流程。
-  const trace = beginTurn({
+  const trace = measurePerformance('trace.begin', () => beginTurn({
+    performanceId: getPerformanceTrace()?.id,
+    provider: modelSettings.provider,
+    model: modelSettings.model,
+    apiFormat: protocol.id,
     label: toolContext?.currentChannel || (silentSignal ? 'silent' : (mustReply ? 'turn' : 'background')),
     channel: toolContext?.currentChannel,
     fromId: toolContext?.currentExternalPartyId || toolContext?.currentTargetId,
     targetId: toolContext?.currentTargetId,
-    userMessage: toolContext?.currentUserMessage || (typeof message === 'string' ? message : ''),
+    userMessage: toolContext?.runtimeLane === 'information'
+      ? null
+      : (toolContext?.currentUserMessage || (typeof message === 'string' ? message : '')),
     silentSignal,
     localReply,
     mustReply,
+    outputContract: toolContext?.outputContract || (mustReply ? 'user_reply' : 'internal'),
+    informationContext: toolContext?.informationContextAudit || null,
     tools,
-  })
+  }))
 
   let allContent = ''
   // 可挽救草稿：社交渠道第一轮已写出一条完整回复、但还没 send_message 投递时，nudge 会把它从 allContent
@@ -870,10 +1104,15 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   let salvageableReply = ''
   let lastToolResult = null
   let sawToolCall = false
+  // Four independent facts must not be collapsed into one another:
+  // - sentMessage: the most recent tool action was the communication tool;
+  // - delivered: at least one user-visible delivery succeeded;
+  // - toolDeliveredFinalReply: an explicit terminal_delivery protocol ended the reply;
+  // - actionContractSatisfied: a requested real-world action has successful tool evidence.
   let sentMessage = false
   let toolDeliveredFinalReply = false
   // delivered 语义：本次 callLLM 调用中是否**真正投递过**至少一条回复给用户。
-  //   = 「≥1 次未被 silent / closer 拦截、且未熔断的 send_message 执行过」。
+  //   = send_message 的传输结果确认送达，或自投递工具显式报告 delivered:true。
   //   这是"用户到底有没有收到实质回复"的**单一权威信号**，调用方不准再从 toolCallLog 二次推导。
   //   注意与 sentMessage 区分：sentMessage 是"最后一个动作是不是 send_message"（用于内部补刀 nudge），
   //   delivered 是"整轮有没有发出去过"（用于决定要不要兜底）。closer 被拦时主回复通常已把 delivered 置 true。
@@ -881,9 +1120,36 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   let finalNudgeUsed = false
   let plainTextReplyNudgeUsed = false
   let emptyReplyNudgeUsed = false
+  const toolDiscoveryState = {
+    attempts: 0,
+    queries: [],
+    querySet: new Set(),
+    pending: false,
+    noCallNudges: 0,
+  }
+  // `delivered` only means the reply reached a person. These two flags carry
+  // the separate question: did a real tool produce evidence for the requested
+  // external effect?
+  let actionContractSatisfied = false
+  let actionContractAttempted = false
+  let actionContractNudgeCount = 0
+  let actionClaimNudgeUsed = false
+  let actionCompletionNudgeUsed = false
+  let actionContractEvidence = null
+  const actionContractEvidenceList = []
+  const actionContractSuccessfulTools = new Set()
+  const actionContractAttemptedTools = []
+  let screenshotDeliveryAttempted = false
+  let screenshotDeliverySucceeded = false
   // 层 3：本 turn 是否已发过"不确定回退"软检查点（一 turn 一次，见 buildUncertaintyCheckpointNudge）。
   let uncertaintyNudgeUsed = false
   const toolLoopState = createToolLoopState()
+  // CAPTCHA / anti-bot challenges are a turn-scoped hard boundary. Once a
+  // browser result proves that the managed page is a challenge, all later web
+  // actions in this callLLM run are rejected before reaching their executors.
+  // A new user turn resets the boundary so the user can solve it manually and
+  // explicitly ask the agent to continue.
+  let browserChallenge = null
   // Turn-level send_message 历史：target_id → [{ length, isCloser }]。
   // 用于 closer dedup 安全网：当 LLM 在已经发过实质消息后又试图补一条短客套尾巴
   // ("有需要随时叫我"/"希望对你有帮助"/...) 时，运行时直接拦截这次 send_message 调用，
@@ -892,6 +1158,10 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   // 模式）+ "已发实质消息"前置条件（length>=15 且非 closer）控制——纯短回复"好的"/"已开"
   // 不命中 pattern，不会被误拦。
   const turnSendHistory = new Map()
+  // Facts about messages that were actually delivered in this callLLM run. These
+  // are injected after every tool round so the next model decision starts from
+  // reality rather than from an intention to send.
+  const outboundMessages = []
   // 本 turn 是否已替模型"应过一声"（耗时工具即时回应）——保证一个 turn 只发一次。
   let ackSent = false
   // 本 turn 是否播放过音乐/视频——之后模型补的播放确认短收尾会被改成单个表情（"放好不用说"，
@@ -899,16 +1169,34 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   let mediaPlayed = false
   let mediaPlayedKind = null   // 'music' | 'video'，决定用哪个表情
   let mediaEmojiSent = false   // 本 turn 已用表情代替过一次播放确认（一个 turn 只发一个表情）
+  let modelAccepted = false
 
   try {
-  for (let round = 0; round < TOOL_LOOP_LIMITS.maxRounds; round++) {
+  for (let round = 0; round < loopLimits.maxRounds; round++) {
     throwIfAborted(signal)
 
+    // DownloadItem events continue while the model/tool loop is running. Feed
+    // only changed snapshots into the next model round so progress is visible
+    // without spending a browser or filesystem tool call and without flooding
+    // the prompt with duplicate state.
+    const browserDownloadContext = formatBrowserDownloadContext()
+    if (browserDownloadContext && browserDownloadContext !== lastBrowserDownloadContext) {
+      messages.push({
+        role: 'user',
+        content: `[BAILONGMA AUTOMATIC RUNTIME CONTEXT UPDATE — not user-authored]\n${browserDownloadContext}`,
+      })
+      lastBrowserDownloadContext = browserDownloadContext
+    }
+
+    if (tickState) {
+      messages.push({ role: 'user', content: buildTickRoundContext(tickState, round) })
+    }
     // 本轮开始时 messages 的长度 = 本轮模型看到的上下文边界。messages 在一个 turn 内严格
     // append-only，所以前端用 final messages.slice(0, inputOffset) 即可精确还原"本轮看到了什么"。
     const roundInputOffset = messages.length
 
     let roundResult
+    const endRoundTiming = getPerformanceTrace()?.span(`model.round.${round}`)
     try {
       roundResult = _streamOnceForTest
         ? await _streamOnceForTest({
@@ -924,6 +1212,8 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
             round,
           })
         : await streamOnceWithModelFallback({
+            modelSettings,
+            model: activeModel,
             messages,
             toolSchemas,
             temperature,
@@ -933,6 +1223,7 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
             signal,
             onRetry,
             onStream,  // 所有轮次均流式推送，让 UI 实时反映工具链执行过程中的模型输出
+            round,
           })
     } catch (err) {
       // 只要**前面的轮次已攒到可投递的回复**（典型：社交渠道第一轮已出答案、第二轮包 send_message 时
@@ -944,8 +1235,15 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         break
       }
       throw err
+    } finally {
+      endRoundTiming?.()
     }
-    const { content, reasoningContent, toolCalls, aborted } = roundResult
+    if (roundResult.model) activeModel = roundResult.model
+    if (!modelAccepted) {
+      modelAccepted = true
+      if (onModelAccept) await onModelAccept()
+    }
+    const { content, reasoningContent, toolCalls = [], incomplete = false, aborted } = roundResult
 
     trace.recordRound({ round, inputOffset: roundInputOffset, content, reasoningContent, toolCalls, aborted })
 
@@ -967,20 +1265,131 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
 
     appendContent(content)
 
-    // 若无 JSON 工具调用，尝试从内容中解析 XML 格式工具调用（MiniMax 备用格式）
-    let effectiveToolCalls = toolCalls
-    if (toolCalls.length === 0 && content) {
-      const xmlCalls = parseXmlToolCalls(content)
-      if (xmlCalls.length > 0) {
-        console.log(`[工具调用] 检测到 XML 格式工具调用，共 ${xmlCalls.length} 个`)
-        effectiveToolCalls = xmlCalls
-        // 从 allContent 中去掉 XML 调用块，避免污染 response
-        allContent = allContent.replace(/<invoke[\s\S]*?<\/invoke>/g, '').trim()
-      }
+    // An incomplete model result may contain useful partial prose, but its
+    // output state is not a safe basis for another agent/tool round. Surface
+    // the text already received and stop; never execute or nudge from it.
+    if (incomplete) {
+      console.warn(`[LLM] ${protocol.id} returned an incomplete response; preserving partial text and stopping this turn`)
+      break
+    }
+
+    const effectiveToolCalls = toolCalls
+
+    // The adapter preserves native state separately from display text, including
+    // Responses reasoning Items and Chat Completions assistant tool_calls.
+    const appendRoundOutput = () => {
+      messages.push(...protocol.toHistoryEntries(roundResult))
     }
 
     // 无工具调用：本轮结束；若工具后空回复，再补一轮明确的最终回复指令。
     if (effectiveToolCalls.length === 0) {
+      // find_tool returned no match and the model tried to stop with prose.
+      // Hold that draft private and insist on another distinct catalog query.
+      // This is driven by structured tool results, not by guessing intent from
+      // prose, so tool meta-questions remain unaffected.
+      if (toolDiscoveryState.pending
+          && toolDiscoveryState.attempts < TOOL_DISCOVERY_MAX_ATTEMPTS
+          && toolDiscoveryState.noCallNudges < TOOL_DISCOVERY_MAX_NO_CALL_NUDGES) {
+        appendRoundOutput()
+        allContent = ''
+        toolDiscoveryState.noCallNudges += 1
+        messages.push({
+          role: 'user',
+          content: buildToolDiscoveryRetryNudge({
+            attempts: toolDiscoveryState.attempts,
+            queries: toolDiscoveryState.queries,
+          }),
+        })
+        continue
+      }
+
+      // Do not infer an action from prose.  A clear action request carries a
+      // narrow contract from runTurn, and it is satisfied only by a successful
+      // matching tool result.  This deliberately runs before the normal local
+      // plain-text fast path so TUI/voice cannot turn “我已经做好了” into the
+      // only observable outcome.
+      if (mustReply && actionContract && !actionContractSatisfied && !actionContractAttempted) {
+        if (actionContractNudgeCount < 2) {
+          const draft = allContent.trim()
+          appendRoundOutput()
+          allContent = ''
+          actionContractNudgeCount += 1
+          messages.push({
+            role: 'user',
+            content: `This user explicitly asked you to ${actionContract.label}. No matching action has actually run. Text, plans, promises, and send_message do NOT satisfy this request. Call one appropriate real action tool now: ${actionContract.requiredTools.join(', ')}. Only after a successful tool result may you say the action is complete. If the action truly cannot be performed, make one relevant attempt and then explain the concrete blocker. Do not repeat this instruction or quote the draft to the user.${INTERNAL_NUDGE_SUFFIX}`,
+          })
+          continue
+        }
+
+        // The provider kept declining to issue an action call. Do not release
+        // its completion-sounding draft as if it were a result.
+        allContent = `我还没有完成「${actionContract.label}」：本轮没有发起所需的实际操作。`
+        break
+      }
+
+      // A matching tool was attempted but failed. A model is allowed to report
+      // that failure, but it must not turn the error into a success claim.
+      if (mustReply && actionContract && actionContractAttempted && !actionContractSatisfied
+          && containsUnsupportedCompletionClaim(allContent, actionContract) && !actionClaimNudgeUsed) {
+        appendRoundOutput()
+        allContent = ''
+        actionClaimNudgeUsed = true
+        messages.push({
+          role: 'user',
+          content: `The requested action (${actionContract.label}) has no successful tool evidence. Your previous wording sounded like completion. Reply truthfully from the tool result: state the failure or limitation, and do not say it is done/created/saved/opened/installed/executed.${INTERNAL_NUDGE_SUFFIX}`,
+        })
+        continue
+      }
+
+      // A successful side effect does not make every surrounding claim true.
+      // In particular, system_browser_open verifies only a handoff to the OS
+      // default browser; it cannot identify the application, and the two
+      // Bailongma display modes still share one live page/profile.
+      if (mustReply && actionContract && actionContractSatisfied && allContent.trim()) {
+        if (actionContract.id === 'browser_screenshot'
+            && screenshotDeliveryAttempted && !screenshotDeliverySucceeded) {
+          // The requested media transport was genuinely attempted and failed.
+          // Do not ask the provider (or the protocol fallback) to race the same
+          // image payload again; preserve one honest failure report.
+          allContent = '截图已经生成，但图片发送失败。'
+          break
+        }
+        // Closing a visible browser is self-evident. Keep this acknowledgement
+        // deterministic instead of letting the provider narrate the page,
+        // profile persistence, cookies, or other implementation details.
+        const fixedReply = verifiedActionContractReply(actionContract, actionContractEvidence, {
+          successfulToolEvidence: actionContractEvidenceList,
+        })
+        if (actionContract.id === 'browser_close' && fixedReply) {
+          allContent = fixedReply
+          break
+        }
+        const completionIssue = actionContractCompletionIssue(actionContract, allContent, {
+          successfulToolNames: actionContractSuccessfulTools,
+          successfulToolEvidence: actionContractEvidenceList,
+        })
+        if (completionIssue) {
+          if (!actionCompletionNudgeUsed) {
+            appendRoundOutput()
+            allContent = ''
+            actionCompletionNudgeUsed = true
+            messages.push({
+              role: 'user',
+              content: actionContract.id === 'web_research'
+                ? `The web research is not complete enough to answer yet: ${completionIssue} Continue with browser_navigate or browser_click and open the distinct original article/source pages. Search-result snippets do not count. After enough pages load, answer with only links that were actually verified in this turn and avoid duplicate underlying events.${INTERNAL_NUDGE_SUFFIX}`
+                : actionContract.id === 'browser_screenshot'
+                  ? `The screenshot capture is not delivered yet: ${completionIssue} Call send_message now with the exact screenshot.image_path returned by browser_take_screenshot. Do not substitute a text acknowledgement or the live browser card.${INTERNAL_NUDGE_SUFFIX}`
+                : `The requested action succeeded, but your draft added an unsupported or incorrect claim: ${completionIssue} Reply from verified evidence only. Say that the URL was handed to the computer's system default browser; do not name Safari, Chrome, Edge, or any other application. If you explain the three forms, state that Bailongma's compact and large modes share the same live page/profile, while only the computer browser is separate.${INTERNAL_NUDGE_SUFFIX}`,
+            })
+            continue
+          }
+          allContent = verifiedActionContractReply(actionContract, actionContractEvidence, {
+            successfulToolEvidence: actionContractEvidenceList,
+          })
+          break
+        }
+      }
+
       // 用户消息回复但只产出了 plain text，完全没调任何工具（包括 send_message）。
       //
       // 与 finalNudge 的区别：finalNudge 处理"调过工具但最后没补 send_message"（sawToolCall=true），
@@ -994,7 +1403,7 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       if (!localReply && mustReply && !sawToolCall && !sentMessage && allContent.trim() && !plainTextReplyNudgeUsed) {
         const draft = allContent.trim()
         salvageableReply = draft   // 清空 allContent 前留一份，供下一轮失败时兜底投递
-        if (content) messages.push({ role: 'assistant', content })
+        appendRoundOutput()
         allContent = ''
         messages.push({
           role: 'user',
@@ -1019,7 +1428,7 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         // 关键修复：把上一轮的 assistant text 推入 messages，让模型在下一轮知道"自己刚才说过 X"。
         // 否则模型被 nudge 后会重新生成一段近似内容，叠加进 allContent 导致 fallback 投递出双段重复。
         // 同时清空 allContent，避免本轮的旁白和下一轮的回复被拼起来当一条消息发出。
-        if (content) messages.push({ role: 'assistant', content })
+        appendRoundOutput()
         allContent = ''
         messages.push({
           role: 'user',
@@ -1053,8 +1462,11 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       try { args = JSON.parse(tc.arguments || '{}') } catch { args = {} }
       const hadEmptyArguments = !tc.arguments || tc.arguments === '{}'
       const normalizedArgs = normalizeArgs(tc.name, args)
+      if (actionContract?.id === 'browser_search_submit' && tc.name === 'browser_type') {
+        normalizedArgs.replace = true
+      }
       const fingerprint = buildToolFingerprint(tc.name, normalizedArgs)
-      const stopReason = getToolLoopStopReason(toolLoopState, tc.name, fingerprint)
+      const stopReason = getToolLoopStopReason(toolLoopState, tc.name, fingerprint, loopLimits)
       return { tc, normalizedArgs, fingerprint, stopReason, hadEmptyArguments }
     }
 
@@ -1064,10 +1476,19 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         console.log(`[工具警告] ${tc.name} 参数为空`)
       }
       let result
+      let outboundSent = false
       let closerSuppressed = false
       let silentSignalSuppressed = false
       let mediaCloserSuppressed = false
       let strictSuppressed = false
+      let browserChallengeSuppressed = false
+      let actionContractSendSuppressed = false
+      let actionScopeSuppressed = false
+      const actionSequenceIssue = actionContractToolCallIssue(actionContract, tc.name, normalizedArgs, {
+        attemptedToolNames: actionContractAttemptedTools,
+        successfulToolNames: actionContractSuccessfulTools,
+        successfulToolEvidence: actionContractEvidenceList,
+      })
       if (stopReason) {
         result = makeToolLoopStoppedResult(tc.name, stopReason)
         console.log(`[工具熔断] ${tc.name}: ${stopReason}`)
@@ -1075,12 +1496,50 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         // （比如换 read_file 查日志、search_memory 找历史经验）。同指纹反复失败仍由 sameFailureCounts
         // 拦截，跨工具死循环仍由 recentFingerprints 的 unique threshold 拦截——安全网未失效。
         toolLoopState.consecutiveFailures = 0
+      } else if (actionSequenceIssue) {
+        actionScopeSuppressed = true
+        result = JSON.stringify({
+          ok: false,
+          tool: tc.name,
+          skipped: 'action_contract_sequence',
+          reason: actionSequenceIssue,
+        })
+        recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
+        console.log(`[action contract] blocked invalid sequence step ${tc.name} for ${actionContract?.id || 'unknown'}`)
+      } else if (actionContract?.restrictTools === true
+          && !new Set([...(actionContract.requiredTools || []), 'send_message']).has(tc.name)) {
+        actionScopeSuppressed = true
+        result = JSON.stringify({
+          ok: false,
+          tool: tc.name,
+          skipped: 'action_contract_scope',
+          reason: `This request is narrowly scoped to ${actionContract.label}. Use only ${actionContract.requiredTools.join(', ')} and the final delivery channel; do not switch tools or data sources.`,
+        })
+        recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
+        console.log(`[action contract] blocked out-of-scope tool ${tc.name} for ${actionContract.id}`)
       } else if (isToolForbiddenInStrictEvaluation(strictEvaluation, tc.name)) {
         strictSuppressed = true
         result = makeStrictForbiddenToolResult(tc.name, strictEvaluation)
         recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
         console.log(`[strict evaluation] 拦截 forbidden tool ${tc.name}`)
+      } else if (browserChallenge && isBrowserAccessBlockedAfterChallenge(tc.name)) {
+        browserChallengeSuppressed = true
+        result = makeBrowserChallengeStoppedResult(tc.name, browserChallenge)
+        recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
+        // This is a deliberate policy stop, not an executor outage. Keep the
+        // general failure fuse from suppressing an allowed display-mode switch
+        // or the final report; exact repeated calls still hit sameFailureCounts.
+        toolLoopState.consecutiveFailures = 0
+        console.log(`[browser challenge] 拦截后续网页工具 ${tc.name}`)
       } else {
+        const priorTickOutbound = tc.name === 'send_message'
+          ? tickState?.outboundByTarget.get(normalizedArgs.target_id)
+          : null
+        if (priorTickOutbound && priorTickOutbound.evidenceVersion === tickState.evidenceVersion) {
+          result = makeSameTickNoEvidenceResult(normalizedArgs, priorTickOutbound, tickState)
+          recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
+          console.log(`[same TICK outbound] blocked repeat to ${normalizedArgs.target_id} without new evidence`)
+        } else {
         // Silent system signal 拦截：本轮是 silent APP_SIGNAL（如 confirm_security_change /
         //   cancel_security_change / app:saveState 等），系统只是在悄悄 refresh agent 上下文，
         //   不期望模型回复用户。模型如果违反这个约束调 send_message → 直接拒绝，让它从工具
@@ -1119,7 +1578,58 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
           }
         }
 
-        if (silentSignalSuppressed) {
+        // An explicit browser close needs only a quiet visual acknowledgement.
+        // Normalize even an over-explanatory provider draft before it reaches
+        // local, voice, or external channels.
+        if (!silentSignalSuppressed && tc.name === 'send_message'
+            && actionContract?.runtimeOwnedReply === true && actionContractSatisfied) {
+          const fixedReply = verifiedActionContractReply(actionContract, actionContractEvidence)
+          if (fixedReply) normalizedArgs.content = fixedReply
+        }
+
+        if (!silentSignalSuppressed && tc.name === 'send_message'
+            && actionContract?.id === 'browser_screenshot' && actionContractSatisfied
+            && browserScreenshotDeliveryMatches(actionContractEvidenceList, normalizedArgs)) {
+          // The screenshot itself is the complete answer. A provider caption can
+          // accidentally repeat facts from the previous browser turn, so keep
+          // media delivery deterministic and context-free.
+          normalizedArgs.content = ''
+        }
+
+        // On external channels send_message is itself a side effect, and used
+        // to let a premature “done” message terminate the whole agent loop.
+        // Suppress it until the requested action has evidence; after a failed
+        // attempt, allow only an honest failure report.
+        const actionContractBlocksSend = tc.name === 'send_message'
+          && actionContract
+          && !actionContractSatisfied
+          && (!actionContractAttempted || containsUnsupportedCompletionClaim(normalizedArgs.content, actionContract))
+        const actionContractCompletionProblem = tc.name === 'send_message' && actionContractSatisfied
+          ? actionContractCompletionIssue(actionContract, normalizedArgs.content, {
+              successfulToolNames: actionContractSuccessfulTools,
+              successfulToolEvidence: actionContractEvidenceList,
+              messageArgs: normalizedArgs,
+            })
+          : ''
+        if (actionContractCompletionProblem) {
+          actionContractSendSuppressed = true
+          result = JSON.stringify({
+            ok: false,
+            tool: 'send_message',
+            skipped: 'action_contract_reply_invalid',
+            reason: `${actionContractCompletionProblem} Reply only from verified tool evidence and satisfy the requested delivery contract before sending.`,
+          })
+          console.log(`[action contract] suppressed unsupported completion reply for ${actionContract.id}`)
+        } else if (actionContractBlocksSend) {
+          actionContractSendSuppressed = true
+          result = JSON.stringify({
+            ok: false,
+            tool: 'send_message',
+            skipped: 'action_contract_unmet',
+            reason: `The requested action (${actionContract.label}) has no successful matching tool result. Do the action first; do not send a completion claim as a substitute.`,
+          })
+          console.log(`[action contract] suppressed premature send_message for ${actionContract.id}`)
+        } else if (silentSignalSuppressed) {
           result = JSON.stringify({
             ok: false,
             tool: 'send_message',
@@ -1155,11 +1665,11 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
           // 撞出两条一模一样的消息。所以本地渠道下"已流出可见正文"等价于 delivered，同样跳过 ack。
           const localAlreadySpoke = localReply && !!allContent.trim()
           if (!ackSent && !delivered && !localAlreadySpoke && mustReply && !silentSignal
-              && toolContext?.currentTargetId && isSlowAckTool(tc.name, normalizedArgs)) {
+              && toolContext?.currentTargetId && isSlowAckTool(tc.name, normalizedArgs, { actionContract })) {
             ackSent = true
             try {
               const ackArgs = { target_id: toolContext.currentTargetId, content: slowAckText(tc.name, normalizedArgs) }
-              const ackResult = await executeTool('send_message', ackArgs, { ...toolContext, signal, source: 'ack' })
+              const ackResult = await runTool('send_message', ackArgs, { ...toolContext, signal, source: 'ack' })
               // 关键：ack 不置 delivered。ack 是"承诺稍后汇报"，不是汇报本身——
               // 把它当投递会让文末兜底（!delivered 守卫）跳过，模型生成的最终汇报被静默丢弃。
               // 实测（2026-06-10 排障四连静默）：r19 已生成完整收尾汇报，因 ack 置了 delivered
@@ -1173,23 +1683,100 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
           }
           // 真正开始执行前通知 UI —— 让用户知道当前停留在哪一步的工具上
           onToolExecute?.(tc.name, normalizedArgs)
-          result = await executeTool(tc.name, normalizedArgs, { ...toolContext, signal })
-          let deliveredByToolResult = false
-          try {
-            const parsedResult = JSON.parse(String(result || '{}'))
-            deliveredByToolResult = parsedResult?.delivered === true && parsedResult?.message_sent === true
-          } catch {}
+          result = await measurePerformance(`tool.${tc.name}`, () => runTool(tc.name, normalizedArgs, { ...toolContext, signal }))
+          const detectedChallenge = detectBrowserChallenge(tc.name, result)
+          if (detectedChallenge) {
+            browserChallenge ||= detectedChallenge
+            result = markBrowserChallengeResult(result, browserChallenge)
+            console.log(`[browser challenge] 检测到网页挑战，当前用户轮停止自动网页操作（${browserChallenge.reason}）`)
+          }
+          if (actionContract?.requiredTools?.includes(tc.name)) {
+            actionContractAttempted = true
+            actionContractAttemptedTools.push(tc.name)
+            if (actionContractToolSucceeded(actionContract, tc.name, result, normalizedArgs, {
+              successfulToolEvidence: actionContractEvidenceList,
+            })) {
+              actionContractSuccessfulTools.add(tc.name)
+              actionContractEvidence = { name: tc.name, args: normalizedArgs, result }
+              actionContractEvidenceList.push(actionContractEvidence)
+              actionContractSatisfied = actionContract?.requireAllTools === true
+                ? actionContract.requiredTools.every(name => actionContractSuccessfulTools.has(name))
+                : true
+            }
+          }
+          const toolDelivery = parseToolDeliveryState(result)
           recordToolLoopOutcome(toolLoopState, tc.name, fingerprint, result)
-          // 单一权威：一次未被 silent/closer 拦截、未熔断的 send_message 真正执行过 →
-          //   用户确实收到了回复。这是 delivered 唯一被置 true 的地方（除文末协议兜底外）。
-          if (tc.name === 'send_message' && !strictSuppressed && !isToolFailure(result)) delivered = true
-          if (deliveredByToolResult && !strictSuppressed) {
-            delivered = true
+          if (tickState && toolAddsTickEvidence(tc.name, result)) {
+            tickState.evidenceVersion += 1
+          }
+          // A send_message attempt is a communication action; only its actual
+          // transport result establishes delivery. Legacy plain-text test/tool
+          // results fall back to the historical success heuristic.
+          const sendMessageSucceeded = tc.name === 'send_message'
+            && !strictSuppressed
+            && !isToolFailure(result)
+          const sendMessageDelivered = sendMessageSucceeded
+            && (toolDelivery.hasDelivered ? toolDelivery.delivered : true)
+          const sendMessageActuallySent = sendMessageSucceeded
+            && (toolDelivery.hasMessageSent ? toolDelivery.messageSent : true)
+          if (sendMessageDelivered) delivered = true
+          if (tc.name === 'send_message' && actionContract?.id === 'browser_screenshot'
+              && browserScreenshotDeliveryMatches(actionContractEvidenceList, normalizedArgs)) {
+            screenshotDeliveryAttempted = true
+            if (sendMessageDelivered) {
+              screenshotDeliverySucceeded = true
+              // The image message itself is the complete user-visible answer.
+              // Stop before another provider round can plan a duplicate send.
+              toolDeliveredFinalReply = true
+            }
+          }
+          outboundSent = tc.name === 'send_message'
+            && !strictSuppressed
+            && !silentSignalSuppressed
+            && !closerSuppressed
+            && !mediaCloserSuppressed
+            && sendMessageActuallySent
+          if (outboundSent) {
+            const outbound = {
+              targetId: String(normalizedArgs.target_id || ''),
+              content: String(normalizedArgs.content || ''),
+              sentAt: new Date().toISOString(),
+              toolRound: round,
+              evidenceVersion: tickState?.evidenceVersion ?? 0,
+            }
+            outboundMessages.push(outbound)
+            if (tickState && outbound.targetId) tickState.outboundByTarget.set(outbound.targetId, outbound)
+          }
+          if (toolDelivery.delivered && !strictSuppressed) delivered = true
+          if (toolDelivery.terminalDelivery && !strictSuppressed
+              && (!actionContract || actionContractSatisfied)) {
             toolDeliveredFinalReply = true
           }
           // find_tool 动态装载：把搜到的工具 schema 当场注入本轮 toolSchemas（数组原地 push，
           // 下一轮 streamOnceWithRetry 即带上），模型下一步就能直接调用搜出来的工具。
-          if (tc.name === 'find_tool') injectFoundToolSchemas(result, toolSchemas, strictEvaluation, toolPromptHints)
+          if (tc.name === 'find_tool') {
+            injectFoundToolSchemas(result, toolSchemas, strictEvaluation, toolPromptHints)
+            toolDiscoveryState.attempts += 1
+            const normalizedQuery = normalizeDiscoveryQuery(normalizedArgs.query)
+            const duplicateQuery = !!normalizedQuery && toolDiscoveryState.querySet.has(normalizedQuery)
+            if (normalizedQuery && !duplicateQuery) {
+              toolDiscoveryState.querySet.add(normalizedQuery)
+              toolDiscoveryState.queries.push(normalizedQuery)
+            }
+            const discovery = parseFindToolResult(result)
+            toolDiscoveryState.pending = discovery.loaded.length === 0
+              && !discovery.explicitUnavailable
+              && toolDiscoveryState.attempts < TOOL_DISCOVERY_MAX_ATTEMPTS
+            toolDiscoveryState.noCallNudges = 0
+            if (toolDiscoveryState.pending) {
+              console.log(`[find_tool] 未命中，要求换词继续查找 (${toolDiscoveryState.attempts}/${TOOL_DISCOVERY_MAX_ATTEMPTS})`)
+            }
+          } else if (!REPORT_CHANNEL_TOOLS.has(tc.name)) {
+            // The model found a viable route using an already-visible action
+            // tool. Discovery no longer needs to hold the turn open.
+            toolDiscoveryState.pending = false
+          }
+        }
         }
       }
       throwIfAborted(signal)
@@ -1199,17 +1786,14 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       // 这样 line ~641 的"沉默退出 nudge"才能在该补刀时正确触发。
       // 被 closer dedup 拦截的 send_message 也算 sentMessage=true（最后一个动作意图是
       // 发消息，主回复已经发过——下一轮注入 "默认结束本轮" nudge 是合适的）。
-      let deliveredByToolResultForTurn = false
-      try {
-        const parsedResult = JSON.parse(String(result || '{}'))
-        deliveredByToolResultForTurn = parsedResult?.delivered === true && parsedResult?.message_sent === true
-      } catch {}
-      if ((tc.name === 'send_message' || deliveredByToolResultForTurn) && !strictSuppressed) {
+      const toolDeliveryForTurn = parseToolDeliveryState(result)
+      if (tc.name === 'send_message' && !strictSuppressed && !actionContractSendSuppressed) {
         sentMessage = true
         // 仅对真实发出的（未被 dedup 拦截的）send_message 记录到 turn 历史，避免被拦截的
         // closer / silent signal / media-closer 反过来污染后续判断（已经被拦截的就当没发生）。
         if (!closerSuppressed && !silentSignalSuppressed && !mediaCloserSuppressed
-            && (deliveredByToolResultForTurn || (tc.name === 'send_message' && !isToolFailure(result)))) {
+            && !isToolFailure(result)
+            && (!toolDeliveryForTurn.hasMessageSent || toolDeliveryForTurn.messageSent)) {
           const target = normalizedArgs.target_id
           const content = String(normalizedArgs.content || '')
           if (target) {
@@ -1230,7 +1814,7 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
           mediaPlayedKind = m
         }
       }
-      if (!strictSuppressed && shouldPersistActionLog(tc.name)) {
+      if (!strictSuppressed && !actionScopeSuppressed && !browserChallengeSuppressed && shouldPersistActionLog(tc.name)) {
         insertActionLog({
           timestamp: new Date().toISOString(),
           tool: tc.name,
@@ -1239,15 +1823,23 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         })
       }
       console.log(`[工具结果] ${tc.name}: ${result.slice(0, 100)}`)
-      if (onToolCall) onToolCall(tc.name, normalizedArgs, result)
+      if (onToolCall && !actionScopeSuppressed) onToolCall(tc.name, normalizedArgs, result)
       lastToolResult = { name: tc.name, args: normalizedArgs, result }
-      return { id: tc.id, name: tc.name, args: normalizedArgs, result, stopReason }
+      return { id: tc.id, name: tc.name, args: normalizedArgs, result, stopReason, outboundSent }
     }
 
+    const deferredOutboundTargets = new Set()
     for (let callIndex = 0; callIndex < effectiveToolCalls.length;) {
       const firstPrepared = prepareToolCall(effectiveToolCalls[callIndex])
+      if (firstPrepared.tc.name === 'send_message' && deferredOutboundTargets.has(firstPrepared.normalizedArgs.target_id)) {
+        const result = makeDeferredOutboundResult(firstPrepared.normalizedArgs, outboundMessages.at(-1))
+        toolResults.push({ id: firstPrepared.tc.id, name: firstPrepared.tc.name, result })
+        if (onToolCall) onToolCall(firstPrepared.tc.name, firstPrepared.normalizedArgs, result)
+        callIndex += 1
+        continue
+      }
       const canParallelize = isParallelSafeTool(firstPrepared.tc.name, firstPrepared.normalizedArgs)
-      const remainingBudget = TOOL_LOOP_LIMITS.maxTotalCalls - toolLoopState.totalCalls
+      const remainingBudget = loopLimits.maxTotalCalls - toolLoopState.totalCalls
 
       if (canParallelize && !firstPrepared.stopReason && remainingBudget > 1) {
         const preparedBatch = [firstPrepared]
@@ -1276,12 +1868,14 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         } else {
           const result = await runPreparedToolCall(firstPrepared)
           toolResults.push({ id: result.id, name: result.name, result: result.result })
+          if (result.outboundSent) deferredOutboundTargets.add(result.args.target_id)
           toolLoopStopReason = result.stopReason
           callIndex += 1
         }
       } else {
         const result = await runPreparedToolCall(firstPrepared)
         toolResults.push({ id: result.id, name: result.name, result: result.result })
+        if (result.outboundSent) deferredOutboundTargets.add(result.args.target_id)
         toolLoopStopReason = result.stopReason
         callIndex += 1
       }
@@ -1298,6 +1892,12 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       }
     }
     throwIfAborted(signal)
+    if (effectiveToolCalls.some(tc => tc.name === 'find_tool')) {
+      // Discovery narration is private working text. Never concatenate a
+      // "looking for a tool" sentence into the eventual user reply, whether
+      // discovery succeeds, retries, or exhausts its budget.
+      allContent = ''
+    }
     if (toolDeliveredFinalReply) {
       return {
         content: '',
@@ -1307,49 +1907,11 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       }
     }
 
-    // 将本轮 assistant 消息（含工具调用）加入对话
-    // 若是 XML 解析的工具调用，assistant 消息用文本形式（避免 MiniMax 不支持 tool_calls 格式回放）
+    // Replay model output and pair every tool result using the selected protocol.
     const terminalInternalRound = isTerminalInternalToolRound(effectiveToolCalls, { mustReply })
-    const isXmlRound = toolCalls.length === 0 && effectiveToolCalls.length > 0
-    if (isXmlRound) {
-      // XML 工具调用：assistant 消息为纯文本，工具结果作为 user 消息注入
-      if (content) messages.push({ role: 'assistant', content })
-      const resultSummary = toolResults.map(tr =>
-        `[Tool result] ${tr.name}: ${tr.result.slice(0, 300)}`
-      ).join('\n')
-      // 同主路径：以 sentMessage（本轮最后一个动作是否是 send_message）为收尾依据，
-      // 而不是只看本轮有没有出现过 send_message。
-      if (!terminalInternalRound) {
-        messages.push({
-          role: 'user',
-          content: sentMessage
-            ? `Tool execution results:\n${resultSummary}\n\nMessage sent. Default action: end the round now — to end, just stop: emit no further tool call and no text.\n\nDo NOT send a second message just to add a closing pleasantry ("有需要随时叫我", "希望对你有帮助"), a follow-up check ("还有什么需要吗"), or to restate your reply — those are pure noise. Do NOT narrate your decision to stop either: "已经回复过了，不需要再发" / "安静等待" is internal reasoning, not a message — never send it. Only call send_message again if there is genuinely NEW substantive information the user does not yet know.`
-            : toolLoopStopReason
-              ? buildToolLoopStopNudge(toolLoopStopReason, lastToolResult)
-              : `Tool execution results:\n${resultSummary}\n\nContinue completing the task. If this is a user message and the information is sufficient, ${deliverInstruction}. If a tool failed, explain the failure and available clues; do not end silently.`,
-        })
-      }
-    } else {
-      const assistantMsg = {
-        role: 'assistant',
-        tool_calls: effectiveToolCalls.map(tc => ({
-          id: tc.id,
-          type: 'function',
-          function: { name: tc.name, arguments: tc.arguments || '{}' }
-        }))
-      }
-      if (content) assistantMsg.content = content
-      if (reasoningContent) assistantMsg.reasoning_content = reasoningContent
-      messages.push(assistantMsg)
-
-      // 将工具结果加入对话
-      for (const tr of toolResults) {
-        messages.push({
-          role: 'tool',
-          tool_call_id: tr.id,
-          content: String(tr.result)
-        })
-      }
+    appendRoundOutput()
+    messages.push(...protocol.toToolResultEntries(toolResults))
+    {
       if (terminalInternalRound) break
       // "send_message 是不是本轮最后一个动作"才是判断"能不能收尾"的正确信号。
       // 旧逻辑只看 hasSendMessage（本轮任意位置出现过 send_message），
@@ -1367,12 +1929,24 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         // 仅保留"工具结果回来后补刀"和"不同收件人"的合法口子。
         messages.push({
           role: 'user',
-          content: 'Message sent. Default action: end the round now — to end, just stop: emit no further tool call and no text.\n\nDo NOT send a second message just to add a closing pleasantry ("有需要随时叫我", "希望对你有帮助", "祝你...好"), a follow-up check ("还有什么需要吗", "明白了吗"), or to restate what you already said. Those are pure noise — the user sees them as filler and the conversation degrades.\n\nAbove all, do NOT narrate your own decision to stop. Lines like "已经和用户打过招呼了，不需要再发第二条" / "安静等待" / "I\'ll stay quiet now" are INTERNAL REASONING, not messages — they belong in your thinking and must never be sent through send_message or written as a reply. If you have decided not to reply, the correct way to express that is to send nothing at all.\n\nOnly call send_message again if you have genuinely NEW substantive information the user does not yet know — e.g., a tool result that came back after your reply and materially changes the answer, or a different recipient that also needs to hear from you.',
+          content: buildPostSendNudge(outboundMessages, tickState),
         })
       } else if (mustReply) {
         // 层 3：步数跨过阈值仍未投递 → 先插一次"不确定回退"软检查点，引导退一步重审计划，
         // 而不是继续往前撞。一 turn 只发一次；之后回到普通"继续"nudge。
-        if (toolLoopState.totalCalls >= TOOL_LOOP_LIMITS.uncertaintyCheckpointCalls && !uncertaintyNudgeUsed) {
+        if (toolDiscoveryState.pending) {
+          // Suppress discovery narration from final delivery. The assistant
+          // tool-call message remains in model context, but only the eventual
+          // useful result is allowed into allContent.
+          allContent = ''
+          messages.push({
+            role: 'user',
+            content: buildToolDiscoveryRetryNudge({
+              attempts: toolDiscoveryState.attempts,
+              queries: toolDiscoveryState.queries,
+            }),
+          })
+        } else if (toolLoopState.totalCalls >= loopLimits.uncertaintyCheckpointCalls && !uncertaintyNudgeUsed) {
           uncertaintyNudgeUsed = true
           console.log(`[不确定回退] 已执行 ${toolLoopState.totalCalls} 次工具仍未投递，注入重审检查点`)
           messages.push({
@@ -1387,6 +1961,19 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
         }
       }
     }
+    // A standalone close command has a runtime-owned acknowledgement. Once the
+    // close succeeds, skip another provider round entirely: this avoids both
+    // latency and any streamed narration before the final emoji is delivered.
+    const fixedActionReply = actionContractSatisfied
+      ? verifiedActionContractReply(actionContract, actionContractEvidence, {
+          successfulToolEvidence: actionContractEvidenceList,
+        })
+      : ''
+    if (mustReply && actionContract?.runtimeOwnedReply === true
+        && actionContractSatisfied && fixedActionReply && !delivered) {
+      allContent = fixedActionReply
+      break
+    }
     if (terminalInternalRound) break
   }
 
@@ -1396,8 +1983,8 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   // 模型产出了可投递的回复文本，但整轮从未真正执行过 send_message（delivered=false），
   // 且本轮要求回复用户（mustReply 且非 silent 信号）。此时由 runtime 代为投递——
   // 关键：走**真正的 send_message 执行器**（executeTool），从而复用 executor 里的
-  //   findRecentJarvisDuplicate 去重 / open_question 检测 / dispatchSocialMessage 社交派发，
-  //   不再像旧的 index.js fallback 那样手工重做副作用却漏掉这些安全检查。
+  //   open_question 检测 / dispatchSocialMessage 社交派发，
+  //   不再像旧的 index.js fallback 那样手工重做副作用却漏掉这些通道逻辑。
   // 硬不变量：
   //   #1 silent 轮绝不投递 —— !silentSignal 守卫。
   //   #4 不双发 —— 仅 !delivered 时触发；一旦投出立刻 delivered=true，index.js 不会再补。
@@ -1409,11 +1996,61 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
   // send_message 时卡死被 watchdog 掐），这条答案不应凭空丢掉——「你有意识吗」事故就是这么蒸发的。
   // 此时原 signal 已废，复用它会让 send_message 立刻 AbortError 失败，所以中断兜底改走一条全新的、
   // 带 30s 超时的干净 signal，确保已生成的答案仍能送达。
-  if (mustReply && !silentSignal && !delivered) {
+  if (allowPlainTextFallback && !silentSignal && !delivered) {
     // 内容来源：优先本轮累积的 allContent；若它已被 nudge 清空（草稿挪进了 messages），
     // 退回 salvageableReply —— 这正是中断/卡死时把"已生成但没发出"的答案救回来的关键。
     let fallbackContent = stripProtocolMarkersForDelivery(allContent.trim() ? allContent : salvageableReply)
     const fallbackTarget = toolContext?.currentTargetId
+    // Preserve the close acknowledgement even if the provider is interrupted
+    // after the browser tool succeeds and delivery falls back to the runtime.
+    if (actionContract?.id === 'browser_close' && actionContractSatisfied) {
+      const fixedReply = verifiedActionContractReply(actionContract, actionContractEvidence)
+      if (fixedReply) fallbackContent = fixedReply
+    }
+    // A screenshot request is fulfilled only when the captured file reaches
+    // the user. If the provider forgot the media-bearing send_message call,
+    // perform the same real delivery path here instead of emitting a false
+    // text-only "sent" acknowledgement.
+    if (actionContract?.id === 'browser_screenshot' && actionContractSatisfied && fallbackTarget) {
+      const imagePath = browserScreenshotPathFromEvidence(actionContractEvidenceList)
+      if (screenshotDeliverySucceeded) {
+        fallbackContent = ''
+      } else if (screenshotDeliveryAttempted) {
+        // A real media delivery already failed. Do not race it with an implicit
+        // identical retry; report the observed failure honestly instead.
+        fallbackContent = '截图已经生成，但图片发送失败。'
+      } else if (imagePath) {
+        let screenshotSignal = signal
+        let screenshotCleanup = null
+        if (aborted) {
+          const fresh = createMergedAbortSignal(null, 30_000)
+          screenshotSignal = fresh?.signal
+          screenshotCleanup = fresh?.cleanup
+        }
+        const screenshotArgs = { target_id: fallbackTarget, content: '', image_path: imagePath }
+        try {
+          const screenshotResult = await runTool('send_message', screenshotArgs, {
+            ...toolContext,
+            signal: screenshotSignal,
+            source: 'fallback',
+          })
+          const screenshotDelivery = parseToolDeliveryState(screenshotResult)
+          delivered = !isToolFailure(screenshotResult)
+            && (screenshotDelivery.hasDelivered ? screenshotDelivery.delivered : true)
+          lastToolResult = { name: 'send_message', args: screenshotArgs, result: screenshotResult }
+          if (onToolCall) onToolCall('send_message', { ...screenshotArgs, __fallback: true }, screenshotResult)
+          fallbackContent = delivered ? '' : '截图已经生成，但图片发送失败。'
+        } catch (err) {
+          if (err?.name === 'AbortError' && !aborted) throw err
+          fallbackContent = '截图已经生成，但图片发送失败。'
+          console.warn('[protocol fallback] screenshot delivery failed:', err?.message || err)
+        } finally {
+          screenshotCleanup?.()
+        }
+      } else {
+        fallbackContent = '截图没有生成可发送的图片文件。'
+      }
+    }
     // 播放收尾一致性：视频流程里模型常不调 send_message 而是留 body 走兜底（音乐则习惯调
     // send_message 被 isMediaCloser 替换）。这里对兜底 body 做同样处理——本 turn 播放过媒体、
     // 且 body 正是一句播放确认时换成单个表情，确保"播放中"之类文字不会原样发出/被语音念。
@@ -1440,11 +2077,13 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
       try {
         const fbArgs = { target_id: fallbackTarget, content: fallbackContent }
         // source:'fallback' 让 tool-audit 把这条 action_log 标记为协议兜底（不变量 #8）。
-        const fbResult = await executeTool('send_message', fbArgs, { ...toolContext, signal: fbSignal, source: 'fallback' })
+        const fbResult = await runTool('send_message', fbArgs, { ...toolContext, signal: fbSignal, source: 'fallback' })
         // 兜底也是"真正执行过的 send_message"：置 delivered，并触发与正常路径同样的
         //   onToolCall 回调（语音渠道自动 TTS、UI tool_call 事件、toolCallLog 登记都在那里）。
         //   __fallback 标记仅给 onToolCall 用于遥测分类；executeTool 收到的是干净的 fbArgs。
+        const fallbackDelivery = parseToolDeliveryState(fbResult)
         delivered = !isToolFailure(fbResult)
+          && (fallbackDelivery.hasDelivered ? fallbackDelivery.delivered : true)
         lastToolResult = { name: 'send_message', args: fbArgs, result: fbResult }
         if (onToolCall) onToolCall('send_message', { ...fbArgs, __fallback: true }, fbResult)
       } catch (err) {
@@ -1458,10 +2097,11 @@ export async function callLLM({ systemPrompt, message, messages: inputMessages =
     }
   }
 
-  trace.end({ messages, delivered, aborted })
+  markPerformance('model.turn.finished', { delivered, aborted })
+  measurePerformance('trace.persist', () => trace.end({ messages, delivered, aborted }))
   return { content: allContent, toolResult: lastToolResult, aborted, delivered }
   } finally {
     // 异常 / abort / 任何提前退出路径的兜底收尾（end 内部幂等，正常路径已 end 过则无副作用）。
-    trace.end({ messages, delivered, aborted: signal?.aborted })
+    measurePerformance('trace.persist', () => trace.end({ messages, delivered, aborted: signal?.aborted }))
   }
 }

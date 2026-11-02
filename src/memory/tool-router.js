@@ -1,16 +1,14 @@
 // 按需注入工具选择器（动态上下文记忆池第 4 步）。
 //
-// 之前 injector.js 把约 35-40 个工具 schema 全量塞进每轮 LLM 调用的 tools
-// 字段，单这一项就占 6-9K token。这里按"领域 + 意图"分组，只注入这轮真正
-// 用得上的组——其它组省掉。
+// 工具选择有两层：能力注册表中已经声明为当前意图可直接执行的能力，以及明确的
+// 本地文件任务，会在首轮注入其工具；其余通用能力仍通过 find_tool 按需发现。这样
+// 不会把全部工具塞进每轮上下文，也不会让“做个网页并保存”这类常见请求先白白
+// 消耗一轮发现工具。
 //
 // 规则要点：
-//   1) 按"动作意图"匹配（动词为主），不复用 keywords.js 的话题抽取
-//   2) ActionLog 保活：最近 10 次工具调用强制注入，保证跨轮连贯
-//   3) TICK 心跳广注入：awakening exploration 阶段 agent 可能突发奇想
-//   4) Fallback 安全网：最终工具数 < 8 时补 web + filesystem（最常用兜底）
-//   5) 用户已安装工具永远全注入（marketplace 是用户主动行为）
-//   6) 多模态生成工具：mmCaps 已配置 AND 关键词命中才注入，避免太激进
+//   1) 能力注册表和高置信本地文件意图声明首轮可用性。
+//   2) TICK 和启动自检保留其运行时必需的控制工具。
+//   3) 已安装的用户工具及本地视觉工具可见，但是否调用始终由主模型决定。
 //
 // 输入 ctx：
 //   - messageBody          已剥离 envelope 的消息正文
@@ -27,10 +25,8 @@
 //
 // 输出：去重后的 tools: string[]
 
-import { getStatus as getTickerStatus } from '../ticker.js'
-// 已迁能力的工具名 + 工具注入选择器由能力注册表提供（单向依赖：registry 不 import 本文件）。
-import { WEB_TOOLS, HOTSPOT_TOOLS, capabilityToolsFor } from '../capabilities/capability-registry.js'
-import { shouldInjectCapabilityDemo } from '../capability-demo-intent.js'
+// 已迁能力的工具注入选择器由能力注册表提供（单向依赖：registry 不 import 本文件）。
+import { capabilityToolsFor, isBrowserDownloadTaskIntent } from '../capabilities/capability-registry.js'
 
 // ---- 工具分组 ----
 //
@@ -38,13 +34,9 @@ import { shouldInjectCapabilityDemo } from '../capability-demo-intent.js'
 const CORE_TOOLS = [
   'send_message',
   'recall_memory',
-  // find_tool：工具发现入口。每轮只注入约 35 个工具里命中意图的子集，模型若需要一个本轮没注入的
-  // 工具（比如关键词没命中导致 generate_image / exec_command 没进来），可调 find_tool 搜出来并当场装载。
+  // find_tool：通用/低置信能力的发现入口。模型可在同一回合把查到的 schema 当场装载。
   'find_tool',
   'ui_set',
-  // voice_retire：收起悬浮语音球。常驻很轻（一个小 schema），但保证语音对话轮一定可用；
-  // 何时调由 prompt 的 Voice Orb 段（仅语音轮注入）指导，非语音轮虽在工具表但不会被提示使用。
-  'voice_retire',
 ]
 
 const TASK_CTRL_FULL    = ['set_task', 'complete_task', 'update_task_step', 'review_work']
@@ -54,24 +46,30 @@ const TASK_CTRL_OPENER  = ['set_task']  // 没任务时只暴露 set_task
 // 无任务的临时成果，靠下面这组触发词 / find_tool 主动拉进来。
 const REVIEW_TOOLS      = ['review_work']
 
-// WEB_TOOLS / HOTSPOT_TOOLS 由能力注册表提供（见顶部 import）——它们既是 web/hotspot 能力的
-// 工具，也被下面的 startup self-check / media / fallback 复用。WORLDCUP_TOOLS /
-// SOFTWARE_INSTALL_TOOLS 已随能力迁出本文件。
-const FILESYSTEM_TOOLS  = ['read_file', 'write_file', 'delete_file', 'list_dir', 'make_dir']
-const EXEC_TOOLS        = ['exec_command', 'exec_quick_command', 'exec_task_command', 'exec_background_command', 'download_file', 'kill_process', 'list_processes']
-const MEDIA_TOOLS       = ['media_mode', 'music']
+// 网页搜索、读取和交互、软件安装等已迁能力由 capability registry 提供。
+const FILESYSTEM_TOOLS  = ['read_file', 'write_file', 'edit_file', 'delete_file', 'list_dir', 'make_dir']
+const EXEC_TOOLS        = ['run_command', 'download_file', 'kill_process', 'list_processes']
+const MEDIA_TOOLS       = process.platform === 'darwin'
+  ? ['media_mode']
+  : ['media_mode', 'music']
 const REMINDER_TOOLS    = ['manage_reminder']
-const PREFETCH_TOOLS    = ['manage_prefetch_task']
+const PREFETCH_TOOLS    = ['manage_prefetch_task', 'manage_information_subscription']
 const TICKER_TOOLS      = ['set_tick_interval']
+// Startup self-check is a deterministic, local-only three-step flow. Keep its
+// schemas available in its first turn so the fixed validation cannot be skipped
+// or abandoned while waiting for on-demand discovery.
 const STARTUP_SELF_CHECK_TOOLS = [
   'speak',
   'complete_startup_self_check',
   ...FILESYSTEM_TOOLS,
-  ...WEB_TOOLS,
-  ...MEDIA_TOOLS,
-  ...HOTSPOT_TOOLS,
+  'browser_navigate',
+  'browser_snapshot',
+  'browser_close',
+  'hotspot_mode',
 ]
-const PERSON_CARD_TOOLS = ['person_card_mode']
+// 人物卡片不再从消息文本做关键词或正则分类。只在能展示本机 UI 的真实用户轮
+// 暴露 schema，由主模型理解完整语义后决定是否调用。
+const INTENT_ROUTED_VISUAL_TOOLS = ['person_card_mode', 'knowledge_cortex_mode']
 const FOCUS_BANNER_TOOLS = ['focus_banner']
 const TERMINAL_STREAM_TOOLS = ['terminal_stream']
 const CAPABILITY_DEMO_TOOLS = ['capability_demo']
@@ -79,6 +77,7 @@ const ADMIN_TOOLS       = [
   'manage_tool_factory', 'install_tool', 'uninstall_tool', 'list_tools',
   'set_security', 'connect_wechat', 'connect_feishu',
   'set_location', 'set_agent_name', 'manage_rule',
+  'manage_information_subscription',
   'manage_api_capability',
 ]
 
@@ -103,12 +102,19 @@ const API_CONFIG_CONFIRM_RE = /^(?:yes|yep|ok|okay|sure|do it|go ahead|\u662f|\u
 
 const FILESYSTEM_TRIGGERS = [
   '文件', '路径', '目录', '文件夹', '读取', '读一下', '读下', '看下文件',
-  '写入', '保存', '另存', '存到', '新建', '建一个', '建个文件',
+  '写入', '保存', '另存', '存到', '新建', '建一个', '建个文件', '修改', '编辑', '替换',
   '删除', '删掉', '清理', '文档', 'readme', '日志', '配置文件',
-  'file', 'folder', 'directory', 'path', 'read ', 'write ', 'save ',
+  'file', 'folder', 'directory', 'path', 'read ', 'write ', 'save ', 'edit ', 'replace ',
   'create file', 'delete file', 'mkdir', 'ls ', 'dir ', '.txt', '.md',
   '.json', '.js', '.py', '.html', '.csv',
 ]
+
+// 普通用户往往说“做个主页，保存成网页”，不会说“创建 HTML 文件”。这类表达
+// 已经足够明确，可以直接提供文件工具。后续“把按钮改绿，其他别动”则只有在最近
+// 确实操作过文件时才续接，避免把日常聊天里的“改一下”误判成文件任务。
+const LOCAL_FILE_ARTIFACT_RE = /(?:(?:做|写|建|创建|新建|生成|保存|存成|另存|导出).{0,48}(?:网页|页面|主页|网站|文件|文档|代码|脚本|配置|readme|\.md\b|\.txt\b|\.json\b|\.js\b|\.py\b|\.html?\b)|(?:网页|页面|主页|网站|文件|文档|代码|脚本|配置|readme|\.md\b|\.txt\b|\.json\b|\.js\b|\.py\b|\.html?\b).{0,40}(?:保存|写入|创建|生成|修改|编辑|改成|换成))/i
+const FILE_EDIT_FOLLOWUP_RE = /(?:(?:把|将|再|顺便).{0,50}(?:改成|换成|加上|加一句|删掉|去掉|追加|修改|编辑)|(?:其他|其它|其余).{0,6}(?:别动|不动|不要改))/i
+const FILE_CONTEXT_RE = /(?:read_file|write_file|edit_file|absolute_path|artifact_path|(?:^|[\\/\s"'])(?:[^\\/\s"']+\.)?(?:md|markdown|txt|json|js|mjs|cjs|ts|tsx|jsx|py|html?|css|vue|svelte)(?:\b|["']))/i
 
 const EXEC_TRIGGERS = [
   '运行', '执行', '跑一下', '跑个', '命令', '终端', '控制台', '进程', '杀掉',
@@ -137,12 +143,6 @@ const PREFETCH_TRIGGERS = [
 const TICKER_TRIGGERS = [
   '心跳', '节奏', '间隔', '频率', '多久叫一次', '别老叫', 'tick', 'cadence',
   'heartbeat', 'interval',
-]
-
-const PERSON_CARD_TRIGGERS = [
-  '谁是', '是谁', '是誰', '是个什么人', '是個什麼人', '是什么人', '是什麼人',
-  '是干嘛的', '是幹嘛的', '人物卡片', '人物卡', 'person card',
-  'who is', 'tell me about', 'biography of', 'profile of',
 ]
 
 const FOCUS_BANNER_TRIGGERS = [
@@ -192,10 +192,8 @@ const MUSIC_GEN_TRIGGERS = [
   'compose', 'generate music', 'make a song',
 ]
 const IMAGE_GEN_TRIGGERS = [
-  '画个', '畫個', '画一张', '畫一張', '画一幅', '畫一幅', '画张', '畫張',
-  '画只', '畫隻', '画条', '畫條', '画一个', '畫一個', '画幅', '畫幅',
-  '画一只', '畫一隻', '画一条', '畫一條', '画一座', '畫一座',
-  '帮我画', '幫我畫', '生成图', '生成圖片', '出张图', '出張圖', '配图', '配圖',
+  '画个', '画一张', '画一幅', '画张', '帮我画',
+  '生成图', '生成图片', '出张图', '配图',
   // 注：曾包含 '画图'，但常被"没说画图"等反语命中——改用更强限定的词组
   'draw', 'paint', 'generate image', 'image of', 'picture of',
 ]
@@ -204,6 +202,27 @@ const REVIEW_TRIGGERS = [
   '检查工作', '检查我做的', '再检查', '复核', '查验',
   'review', 'double-check', 'double check', 'verify the work', 'check my work', 'sanity check',
 ]
+
+// 这些意图不需要在日常闲聊里常驻 schema：命中时才给，未命中时仍可通过
+// find_tool 的 TOOL_GROUPS 发现。任务词刻意保持偏窄，漏掉的任务只是不建
+// 持久 task，不会阻止 Agent 直接完成用户请求。
+const TASK_START_TRIGGERS = [
+  '多步任务', '分步任务', '创建任务', '开始任务', '建立任务', '任务计划',
+  '项目计划', '项目任务', '待办', 'todo', '里程碑', '路线图',
+  'multi-step task', 'start a task', 'create a task', 'task plan', 'roadmap', 'milestone',
+]
+const MEMORY_LOOKUP_TRIGGERS = [
+  '你记得', '还记得', '记不记得', '记忆', '回忆', '之前说过', '以前说过', '之前提过', '以前提过',
+  'remember', 'memory', 'recall',
+]
+// Knowledge retrieval is intentionally independent from MEMORY_LOOKUP_TRIGGERS:
+// documents need source/version evidence; memories describe interaction history.
+const KNOWLEDGE_TRIGGERS = [
+  '知识库', '资料库', '文档库', '知识脑区', '根据资料', '根据文档', '收录资料', '导入资料',
+  '检索资料', '搜索资料', '查资料', '查文档', '文档中',
+  'import knowledge', 'search knowledge', 'knowledge base', 'document library', 'according to the document',
+]
+const KNOWLEDGE_TOOLS = ['manage_knowledge_region', 'import_knowledge', 'search_knowledge', 'inspect_knowledge_source']
 
 // 触发词 → 工具组的单一数据源。selectTools（按轮注入）和 find_tool（模型主动搜工具）
 // 共用它，避免两处各维护一份中文关键词。注：CORE / task / memory / 多模态 mmCaps gate 等
@@ -217,7 +236,6 @@ export const TOOL_GROUPS = [
   { triggers: REMINDER_TRIGGERS,     tools: REMINDER_TOOLS },
   { triggers: PREFETCH_TRIGGERS,     tools: PREFETCH_TOOLS },
   { triggers: TICKER_TRIGGERS,       tools: TICKER_TOOLS },
-  { triggers: PERSON_CARD_TRIGGERS,  tools: PERSON_CARD_TOOLS },
   { triggers: FOCUS_BANNER_TRIGGERS, tools: FOCUS_BANNER_TOOLS },
   { triggers: TERMINAL_STREAM_TRIGGERS, tools: TERMINAL_STREAM_TOOLS },
   { triggers: CAPABILITY_DEMO_TRIGGERS, tools: CAPABILITY_DEMO_TOOLS },
@@ -227,6 +245,9 @@ export const TOOL_GROUPS = [
   { triggers: MUSIC_GEN_TRIGGERS,    tools: [MM_GEN_TOOLS.music] },
   { triggers: IMAGE_GEN_TRIGGERS,    tools: [MM_GEN_TOOLS.image] },
   { triggers: REVIEW_TRIGGERS,       tools: REVIEW_TOOLS },
+  { triggers: TASK_START_TRIGGERS,   tools: TASK_CTRL_OPENER },
+  { triggers: MEMORY_LOOKUP_TRIGGERS, tools: ['search_memory', 'probe_memory'] },
+  { triggers: KNOWLEDGE_TRIGGERS, tools: KNOWLEDGE_TOOLS },
 ]
 
 // 通用辅助：消息正文里是否含有给定触发词之一（lower-case 包含）。
@@ -249,58 +270,13 @@ function recentApiCapabilitySetupNeed(recentActionLog = []) {
   })
 }
 
-const PERSON_CARD_NON_PERSON_SUBJECT_RE = /(?:项目|功能|系统|工具|代码|文件|文档|文章|报告|方案|计划|任务|流程|架构|设计|页面|网站|应用|app|接口|api|正则|问题|bug|卡片|面板|按钮|图片|视频|音乐|游戏|天气|热点|热搜)/i
-const PERSON_CARD_GENERIC_SUBJECT_RE = /^(?:这个人|那个人|这人|那人|这位|那位|某个人|某位|有人|谁|哪位|什么人|人物|人物卡|人物卡片)$/i
-
-function cleanPersonCardCandidate(value = '') {
-  return String(value || '')
-    .trim()
-    .replace(/^["'“”‘’「」『』《》]+|["'“”‘’「」『』《》]+$/g, '')
-    .replace(/[，,。.!！：:；;、]+$/g, '')
-    .replace(/\s*(?:是谁|是誰|是什么人|是什麼人|是个什么人|是個什麼人|是干嘛的|是幹嘛的)$/g, '')
-    .replace(/(?:的)?(?:生平|资料|資料|背景|简介|簡介|履历|履歷|故事|百科|个人资料|個人資料)$/g, '')
-    .trim()
-}
-
-function looksLikePersonCardName(value = '') {
-  const name = cleanPersonCardCandidate(value)
-  if (!name || name.length > 32) return false
-  if (PERSON_CARD_NON_PERSON_SUBJECT_RE.test(name)) return false
-  if (PERSON_CARD_GENERIC_SUBJECT_RE.test(name)) return false
-  if (/[?？]/.test(name)) return false
-  if (/(?:帮我|给我|请|麻烦|写|做|生成|打开|关闭|修|改|看下|看看|一下)/.test(name)) return false
-
-  const compact = name.replace(/\s+/g, '')
-  if (/^[\u4e00-\u9fa5·]{2,8}$/.test(compact)) return true
-
-  const latinName = name.replace(/[·]/g, ' ').replace(/\s+/g, ' ').trim()
-  const latinTokens = latinName.split(' ').filter(Boolean)
-  if (latinTokens.length >= 2 && latinTokens.length <= 4) {
-    return latinTokens.every(token => /^[A-Za-z][A-Za-z.'-]{1,24}$/.test(token))
-  }
-  return false
-}
-
-function hitsPersonCardIntent(messageBody = '') {
-  const raw = String(messageBody || '').trim()
-  if (!raw || /热点|热搜/.test(raw)) return false
-
-  if (/(?:打开|显示|弹出|关闭|隐藏|收起).{0,8}(?:人物卡片|人物卡|person card)|(?:人物卡片|人物卡|person card).{0,8}(?:打开|显示|弹出|关闭|隐藏|收起)/i.test(raw)) {
-    return true
-  }
-
-  const patterns = [
-    /^谁是\s*(.+?)[？?]?$/,
-    /^(.+?)\s*(?:是谁|是誰|是什么人|是什麼人|是个什么人|是個什麼人|是干嘛的|是幹嘛的|为什么火|為什麼火|为什么红|為什麼紅)[？?]?$/,
-    /^(?:介绍一下|介绍下|查一下|了解一下|认识一下)\s*(.+?)[？?]?$/,
-    /^(?:who is|tell me about|biography of|profile of)\s+(.+?)[?.!]?$/i,
-  ]
-
-  for (const pattern of patterns) {
-    const match = raw.match(pattern)
-    if (looksLikePersonCardName(match?.[1])) return true
-  }
-  return false
+function hasRecentFilesystemContext(recentActionLog = []) {
+  if (!Array.isArray(recentActionLog)) return false
+  return recentActionLog.slice(-8).some(entry => {
+    if (/^(?:read_file|write_file|edit_file)$/i.test(String(entry?.tool || ''))) return true
+    const text = `${entry?.args_json || ''} ${entry?.result_preview || ''} ${entry?.error || ''}`
+    return FILE_CONTEXT_RE.test(text)
+  })
 }
 
 export function selectTools(ctx = {}) {
@@ -310,160 +286,104 @@ export function selectTools(ctx = {}) {
     senderId = null,
     hasTask = false,
     hasRecall = false,
+    isVoiceTurn = false,
     mmCaps = [],
     recentActionLog = [],
     installedToolNames = [],
     startupSelfCheckActive = false,
     localVisualTurn = true,
     fastUserPath = false,
-    conversationWindow = [],
   } = ctx
 
-  const body = (messageBody || '').toLowerCase()
   const out = new Set(CORE_TOOLS)
   // 被显式抑制的工具名:ActionLog 保活 / installed 列表 / fallback 兜底都要跳过,
   // 最后一道 delete 兜底,确保不被任何路径加回来。用于跨 turn 抑制 set_tick_interval 等，以及挡住已移除的旧工具名。
-  const suppressed = new Set(['generate_video'])
-  // 防止之前 bug 产生的串接工具名（analyze_imagexN）再次注入。等 action log 自然淘汰后移除。
-  suppressed.add('analyze_imageanalyze_image')
-  suppressed.add('analyze_imageanalyze_imageanalyze_image')
-  suppressed.add('analyze_imageanalyze_imageanalyze_imageanalyze_image')
+  const suppressed = new Set([
+    'generate_video',
+    'web_search',
+    'web_read',
+    'fetch_url',
+    'browser_read',
+    'browser_sessions',
+    'browser_open',
+    'browser_inspect',
+    'browser_act',
+  ])
 
-  // 任务控制：有任务 → 全组；没任务 → 仅 set_task（用户能开任务）
-  for (const t of (hasTask ? TASK_CTRL_FULL : TASK_CTRL_OPENER)) out.add(t)
+  // 活跃任务是运行时状态，不是对用户文本的关键词推断。
+  if (hasTask) {
+    for (const t of TASK_CTRL_FULL) out.add(t)
+  }
 
-  // 记忆搜索：跟原行为对齐
-  if (senderId || hasRecall || isTick) out.add('search_memory')
+  // 记忆已由 injector 自动召回并注入 context。search/probe 只在显式记忆
+  // 轮、或 TICK 自主判断时提供；新的用户意图经 find_tool 由模型加载。
+  if (hasRecall || isTick) out.add('search_memory')
 
-  // probe_memory：无副作用的诊断工具，主 agent 想自检"如果现在问 X，会拉到什么"时用。
-  // 跟 search_memory 同一触发条件——任何会需要 search_memory 的场景都可能想用 probe_memory。
-  if (senderId || hasRecall || isTick) out.add('probe_memory')
+  // probe_memory 是诊断工具，不应因每条用户消息自动暴露。
+  if (hasRecall || isTick) out.add('probe_memory')
 
-  // 启动自检：这条链路是一次性系统检查，指令里明确要求语音播报、文件读写、热点面板和视频模式。
+  // 语音悬浮球只存在于语音轮；普通 TUI 文本轮不需要此 schema。
+  if (isVoiceTurn) out.add('voice_retire')
+
+  // 启动自检：一次性固定流程，依次检查文件读写、热点面板和视频模式。
   if (startupSelfCheckActive) {
     for (const t of STARTUP_SELF_CHECK_TOOLS) out.add(t)
   }
 
-  // —— 按关键词逐组判断 ——
-
-  if (hits(body, FILESYSTEM_TRIGGERS)) {
-    for (const t of FILESYSTEM_TOOLS) out.add(t)
-  }
-  if (hits(body, EXEC_TRIGGERS)) {
-    for (const t of EXEC_TOOLS) out.add(t)
-  }
-  if (hits(body, MEDIA_TRIGGERS)) {
-    for (const t of MEDIA_TOOLS) out.add(t)
-    // 媒体场景常需要先联网找链接——尤其视频要 web_search 搜到可嵌入的 B 站 BV 才能播。
-    // 不一并注入 web 工具的话，模型拿不到 web_search，会误以为"没有联网搜索"而直接放弃找视频
-    // （这是"找的视频不能播放/找不到视频"的一个隐藏根因）。音乐用不到也无妨。
-    for (const t of WEB_TOOLS) out.add(t)
-  }
-  if (hits(body, REMINDER_TRIGGERS) || isTick) {
-    for (const t of REMINDER_TOOLS) out.add(t)
-  }
-  if (hits(body, PREFETCH_TRIGGERS) || isTick) {
-    for (const t of PREFETCH_TOOLS) out.add(t)
-  }
-  // Ticker 跨 turn 抑制：用户消息含 ticker 关键词 → 永远注入(用户在主动调度)。
-  // TICK 心跳路径 → 仅在当前没有生效的 custom interval、或剩余 ttl <= 3 时注入。
-  // 已经设过 120s × 15 轮的话,TICK 路径里模型根本看不到这个工具,自然不会反复调。
-  // ttl <= 3 时重新放开,模型如果想延长当前节奏还有机会。
-  // 被抑制的工具进 suppressed,后续 ActionLog 保活也不会把它捞回来。
-  if (hits(body, TICKER_TRIGGERS)) {
+  // Cadence is part of the model's heartbeat judgment.  Its exposure on a
+  // heartbeat comes from the runtime lane, not from wording in user text.
+  if (isTick) {
     for (const t of TICKER_TOOLS) out.add(t)
-  } else if (isTick) {
-    const tickerStatus = getTickerStatus()
-    const tickerLocked = tickerStatus.active && tickerStatus.ttl > 3
-    if (!tickerLocked) {
-      for (const t of TICKER_TOOLS) out.add(t)
-    } else {
-      for (const t of TICKER_TOOLS) suppressed.add(t)
-    }
-  }
-  // —— 能力注册表：已迁能力（web / hotspot / worldcup / software-install）的工具注入 ——
-  // 每个能力用自己的 toolWhen 门（web=关键词|TICK、hotspot=仅 TICK、worldcup=从不自动、
-  // software-install=isSoftwareInstallRequest），保留与旧分支等价的解耦语义。
-  const capCtx = { text: body, rawText: messageBody, isTick, mmCaps, hasTask }
-  for (const t of capabilityToolsFor(capCtx)) out.add(t)
-  if (INLINE_IMAGE_RE.test(messageBody)
-    || (Array.isArray(conversationWindow) && conversationWindow.some(m =>
-      typeof m.content === 'string' && INLINE_IMAGE_RE.test(m.content)
-    ))) {
-    out.add('analyze_image')
   }
 
-  if (hitsPersonCardIntent(messageBody)) {
-    for (const t of PERSON_CARD_TOOLS) out.add(t)
-  }
-  if (hits(body, FOCUS_BANNER_TRIGGERS) || hasTask) {
-    for (const t of FOCUS_BANNER_TOOLS) out.add(t)
-  }
-  if (hits(body, TERMINAL_STREAM_TRIGGERS)) {
-    for (const t of TERMINAL_STREAM_TOOLS) out.add(t)
-  }
-  if (!isTick && localVisualTurn !== false && shouldInjectCapabilityDemo(messageBody)) {
-    for (const t of CAPABILITY_DEMO_TOOLS) out.add(t)
-  }
-  if (hits(body, ADMIN_TRIGGERS)) {
-    for (const t of ADMIN_TOOLS) out.add(t)
-  }
-  if (
-    (API_KEY_RE.test(messageBody) && API_DOCS_RE.test(messageBody))
-    || (API_CONFIG_CONFIRM_RE.test(body.trim()) && recentApiCapabilitySetupNeed(recentActionLog))
-  ) {
-    out.add('manage_api_capability')
-  }
-  // 成果审视：有任务时已随 TASK_CTRL_FULL 注入；这里覆盖"无任务但用户明确要求检查/验收成果"的临时场景。
-  if (hits(body, REVIEW_TRIGGERS)) {
-    for (const t of REVIEW_TOOLS) out.add(t)
-  }
-  // 注：TICK 路径不主动注入 memory 搜索之外的 search_memory（已在上面处理）。
-  // TICK 时按需求注入：core + web + memory + reminders + prefetch + ticker + hotspot
-  // → 已通过 isTick OR 分支覆盖。filesystem / exec / admin / media 仅靠关键词。
+  // An actual attached image is transport data rather than a wording-based
+  // intent.  The model still decides whether to call analyze_image.
+  if (INLINE_IMAGE_RE.test(messageBody)) out.add('analyze_image')
 
-  // —— 多模态生成：mmCaps gate + 关键词命中 ——
-  // 没配能力就别暴露工具（暴露了 agent 也调不通）。
-  // 配了能力但本轮没关键词命中也省掉——TTS schema 三百字符不小，每轮都灌太亏。
-  if (mmCaps.includes('tts')    && hits(body, TTS_TRIGGERS))       out.add(MM_GEN_TOOLS.tts)
-  if (mmCaps.includes('lyrics') && hits(body, LYRICS_TRIGGERS))    out.add(MM_GEN_TOOLS.lyrics)
-  if (mmCaps.includes('music')  && hits(body, MUSIC_GEN_TRIGGERS)) out.add(MM_GEN_TOOLS.music)
-  if (mmCaps.includes('image')  && hits(body, IMAGE_GEN_TRIGGERS)) out.add(MM_GEN_TOOLS.image)
-  // —— ActionLog 保活 ——
-  // 上轮（或最近 10 次）调用过的工具强制带上：跨轮工作流不能因为关键词没命中就断链。
-  // 保活只覆盖白龙马的"已知工具"——installed 工具走单独的全注入路径。
-  // 被抑制的工具(如 ticker 跨 turn 抑制下的 set_tick_interval)跳过 —— 否则模型刚调过又被
-  // ActionLog 拉回来,抑制完全失效。
-  // 过滤无效名称（如之前 bug 產生的 analyze_imageanalyze_image... 串接名）
-  const VALID_TOOL_RE = /^[a-z][a-z0-9_]{1,49}$/
-  if (Array.isArray(recentActionLog)) {
-    for (const entry of recentActionLog) {
-      const name = entry?.tool
-      if (typeof name === 'string' && name && VALID_TOOL_RE.test(name) && !suppressed.has(name)) out.add(name)
-    }
+  // 这是“给模型判断意图”的能力曝光，不是文本触发：无论用户怎样措辞，本地
+  // 用户轮都提供同一 schema；只有模型实际调用后，UI 才会收到开关事件。
+  if (!isTick && localVisualTurn !== false) {
+    for (const t of INTENT_ROUTED_VISUAL_TOOLS) out.add(t)
   }
 
-  // —— 用户安装的扩展工具：永远全注入（用户主动装的不能省） ——
-  if (Array.isArray(installedToolNames)) {
-    for (const name of installedToolNames) {
-      if (name && VALID_TOOL_RE.test(name) && !suppressed.has(name)) out.add(name)
-    }
-  }
-
-  // —— Fastpath 收紧（可选） ——
-  // 实时用户消息：保留 core + web 兜底 + 已命中关键词的所有组，不再额外补。
-  // 当前实现里 fastUserPath 只是个 hint——上面的策略已经天然偏紧；这里仅
-  // 防御性地不做扩张。（不在 fastpath 里删工具，避免误删导致 agent "我不能"）
-  void fastUserPath
-
-  // —— Fallback 安全网 ——
-  // 目标：避免"消息没传明确意图、agent 啥专业能力都没有"的尴尬。
-  // 阈值算法：CORE=7 + 通常 set_task=1 + senderId 带来 search_memory=1 = 9 是常态基线。
-  // < 12 大致表示"基线之外几乎没多组专业能力"，此时补两组最常用兜底（web + filesystem）。
-  if (out.size < 12) {
-    for (const t of WEB_TOOLS) out.add(t)
+  const normalizedMessage = String(messageBody || '').toLowerCase()
+  const knowledgeLibraryIntent = hits(normalizedMessage, KNOWLEDGE_TRIGGERS)
+  const explicitFilesystemIntent = !knowledgeLibraryIntent && !isBrowserDownloadTaskIntent(messageBody) && (
+    hits(normalizedMessage, FILESYSTEM_TRIGGERS)
+    || LOCAL_FILE_ARTIFACT_RE.test(messageBody)
+  )
+  const filesystemContinuation = FILE_EDIT_FOLLOWUP_RE.test(messageBody)
+    && hasRecentFilesystemContext(recentActionLog)
+  if (!isTick && (explicitFilesystemIntent || filesystemContinuation)) {
     for (const t of FILESYSTEM_TOOLS) out.add(t)
   }
+  // —— 用户安装的扩展工具 ——
+  // 用户轮保持原有便利；自主 Tick 由 find_tool 按需发现。最近实际用过的扩展仍会由
+  // 上面的 ActionLog 连贯性通道保活，不会打断正在进行的工作流。
+  if (!isTick && Array.isArray(installedToolNames)) {
+    for (const name of installedToolNames) {
+      if (name && !suppressed.has(name)) out.add(name)
+    }
+  }
+
+  // 已迁能力（浏览器、系统浏览器、软件安装等）的首轮工具由 capability
+  // registry 的 toolWhen 决定。此前这里漏掉了 capabilityToolsFor 调用，
+  // 导致 registry 虽声明了可自动注入，实际却只能先调用 find_tool。
+  const capabilityCtx = {
+    text: String(messageBody || '').toLowerCase(),
+    rawText: String(messageBody || ''),
+    isTick,
+    mmCaps,
+    hasTask,
+    recentBrowserContext: Array.isArray(recentActionLog)
+      && recentActionLog.some(entry => /^browser_(?!clear_data)/i.test(String(entry?.tool || ''))),
+  }
+  for (const name of capabilityToolsFor(capabilityCtx)) {
+    if (name && !suppressed.has(name)) out.add(name)
+  }
+
+  void senderId
+  void fastUserPath
 
   // 最后一道兜底:被 suppressed 的工具不论谁加回来都剃掉。
   // 防御未来扩展时(新分组、新 fallback、新 marketplace 路径)破坏抑制语义。

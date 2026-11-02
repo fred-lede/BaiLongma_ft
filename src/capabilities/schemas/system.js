@@ -91,6 +91,59 @@ export const systemSchemas = {
     }
   },
 
+  manage_information_subscription: {
+    type: 'function',
+    function: {
+      name: 'manage_information_subscription',
+      description: 'Manage turn-context information subscriptions for the user or for yourself as the Agent. Providers are typed local information sources. mode="default" injects every turn, mode="on_demand" injects only when the current input matches the provider or match_keywords, and mode="scheduled" injects on the first Agent turn after interval_minutes elapses (it does not wake the Agent). Preserve an ongoing user request such as "watch my mouse battery and remind me when low" in instruction so it accompanies future snapshots. In an autonomous turn, you may create and manage only subscriber="agent" subscriptions. Use action="providers" to inspect available sources.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['providers', 'list', 'subscribe', 'unsubscribe', 'enable', 'disable'],
+            description: 'Catalog, inspect, create/update, remove, enable, or disable a subscription.'
+          },
+          provider_id: {
+            type: 'string',
+            description: 'Registered provider id, such as system_time, installed_software, or device_peripherals. Required except for providers/list.'
+          },
+          subscriber: {
+            type: 'string',
+            enum: ['auto', 'user', 'agent'],
+            description: 'Who owns the subscription. auto means the current user on a user-driven turn and the Agent on an autonomous turn.'
+          },
+          mode: {
+            type: 'string',
+            enum: ['default', 'on_demand', 'scheduled'],
+            description: 'default=every turn; on_demand=input-matched; scheduled=first turn after the interval.'
+          },
+          interval_minutes: {
+            type: 'number',
+            minimum: 1,
+            maximum: 525600,
+            description: 'For scheduled mode only. Defaults to 60 minutes.'
+          },
+          match_keywords: {
+            type: 'array',
+            items: { type: 'string' },
+            maxItems: 20,
+            description: 'Optional extra literal keywords for on_demand mode.'
+          },
+          reason: {
+            type: 'string',
+            description: 'Short reason for the subscription, useful for later inspection.'
+          },
+          instruction: {
+            type: 'string',
+            description: 'Durable attention/notification intent to inject with future provider snapshots. Preserve the user meaning without inventing numeric thresholds they did not specify.'
+          }
+        },
+        required: ['action']
+      }
+    }
+  },
+
   connect_wechat: {
     type: 'function',
     function: {
@@ -121,13 +174,13 @@ export const systemSchemas = {
     type: 'function',
     function: {
       name: 'find_tool',
-      description: 'Search the full tool catalog for a capability you need but do NOT currently have in your tool list, and load the matching tools so you can call them immediately. Each turn only a subset of tools is loaded based on the message; if you realize you need something not available right now (run a command, generate an image, set a reminder, read a file, check trending news, manage a rule, etc.), call find_tool with a short description of what you want to do — the matched tools become callable on your next step. Do NOT use it to look up tools you already have.',
+      description: 'Search the full tool catalog for a capability you need but do NOT currently have, then load matching tools for the next step. Calling this tool is mandatory when your next concrete action needs a tool that is not visible; never narrate the missing action as prose. If a search returns no loadable match, retry with a materially different query, up to four total attempts: exact tool name if known, action + object, Chinese/English synonyms, then a broader capability category. Never repeat the same query. Once a relevant tool is loaded, stop searching and call it immediately. Only declare the capability unavailable after the distinct searches fail or the result explicitly reports an unavailable schema/provider. Do NOT search for tools already visible.',
       parameters: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
-            description: 'A short natural-language description of the capability you need, e.g. "生成一张图片", "运行命令", "设置提醒", "读取文件", "看热搜". Chinese or English both work.'
+            description: 'A concise discovery query. On retries, use a genuinely different strategy rather than rephrasing the same sentence: e.g. "read_file", then "读取本地文件", then "file filesystem inspect", then "文件系统能力".'
           }
         },
         required: ['query']
@@ -139,7 +192,7 @@ export const systemSchemas = {
     type: 'function',
     function: {
       name: 'set_security',
-      description: 'Request a sandbox security setting change. Shows a confirmation card to the user — the change only takes effect after explicit user approval. Call ONLY when the user explicitly asks to disable or enable the file sandbox or exec sandbox. Do not call speculatively.',
+      description: 'Request a security setting change. Shows a confirmation card to the user — the change only takes effect after explicit user approval. Call ONLY when the user explicitly asks to change a sandbox setting or grant/revoke browser private-network access. Do not call speculatively.',
       parameters: {
         type: 'object',
         properties: {
@@ -150,6 +203,10 @@ export const systemSchemas = {
           exec_sandbox: {
             type: 'boolean',
             description: 'New value for exec sandbox. false = disable (allow absolute paths and home dir). Omit if not changing.'
+          },
+          browser_private_network: {
+            type: 'boolean',
+            description: 'Grant or revoke the interactive browser\'s access to localhost, loopback, and private-network addresses. Default true. This is independent of backend LAN listening.'
           },
           reason: {
             type: 'string',

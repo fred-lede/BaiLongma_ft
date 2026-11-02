@@ -23,6 +23,37 @@
 
     * { box-sizing: border-box; }
 
+    .startup-titlebar { display: none; }
+
+    .windows-titlebar-overlay body::before {
+      content: "";
+      position: fixed;
+      inset: 0 0 auto;
+      z-index: 19;
+      height: env(titlebar-area-height, 38px);
+      pointer-events: none;
+      background: var(--bg);
+      border-bottom: 1px solid rgba(141, 154, 167, 0.14);
+    }
+
+    .windows-titlebar-overlay .startup-titlebar {
+      position: fixed;
+      inset: 0 auto auto 0;
+      z-index: 20;
+      width: env(titlebar-area-width, calc(100% - 138px));
+      height: env(titlebar-area-height, 38px);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 0 14px;
+      color: var(--text);
+      background: transparent;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      -webkit-app-region: drag;
+    }
+
     body {
       margin: 0;
       min-height: 100vh;
@@ -43,6 +74,21 @@
       gap: 32px;
       align-items: center;
       padding: clamp(24px, 4vw, 48px) clamp(28px, 5vw, 72px);
+    }
+
+    .windows-titlebar-overlay .shell {
+      min-height: calc(100vh - 38px);
+      margin-top: 38px;
+    }
+
+    .windows-titlebar-overlay.window-fullscreen body::before,
+    .windows-titlebar-overlay.window-fullscreen .startup-titlebar {
+      display: none;
+    }
+
+    .windows-titlebar-overlay.window-fullscreen .shell {
+      min-height: 100vh;
+      margin-top: 0;
     }
 
     .identity {
@@ -289,8 +335,14 @@
       }
     }
   </style>
+  <script>
+    if (window.bailongma?.isElectron && window.bailongma?.platform === 'win32') {
+      document.documentElement.classList.add('windows-titlebar-overlay');
+    }
+  </script>
 </head>
 <body>
+  <header class="startup-titlebar" aria-label="Window drag area"></header>
   <main class="shell">
     <section class="identity" aria-live="polite">
       <div class="brand-row">
@@ -320,13 +372,17 @@
     </section>
   </main>
 
-  <script>
+  <script type="module">
+    import { localizeDom, observeDomLocalization, t, translateUiText } from '../src/ui/brain-ui/i18n/index.js'
+    localizeDom(document)
+    observeDomLocalization(document.body)
+
     const fallbackSteps = [
-      ['port', '准备本地端口', '锁定 3721 或备用端口'],
-      ['core', '启动本地核心', '加载 Bailongma runtime'],
-      ['resources', '准备工作区', '复制沙箱与音乐资源'],
-      ['tools', '加载工具槽', '恢复已安装能力'],
-      ['api', '启动本地 API', 'HTTP / SSE / WebSocket'],
+      ['port', t('startup.port'), t('startup.portDetail')],
+      ['core', t('startup.core'), t('startup.coreDetail')],
+      ['resources', t('startup.resources'), t('startup.resourcesDetail')],
+      ['tools', t('startup.tools'), t('startup.toolsDetail')],
+      ['api', t('startup.api'), t('startup.apiDetail')],
     ];
 
     const messageEl = document.getElementById('message');
@@ -339,15 +395,15 @@
     let latestState = {
       startedAt,
       percent: 0,
-      message: '正在准备启动环境',
+      message: t('startup.preparing'),
       steps: fallbackSteps.map(([id, label, detail]) => ({ id, label, detail, status: 'pending' })),
     };
 
     function stateText(status) {
-      if (status === 'done') return '完成';
-      if (status === 'running') return '进行中';
-      if (status === 'error') return '失败';
-      return '等待';
+      if (status === 'done') return t('startup.done');
+      if (status === 'running') return t('startup.running');
+      if (status === 'error') return t('startup.failed');
+      return t('startup.waiting');
     }
 
     function render(state) {
@@ -355,7 +411,7 @@
       latestState = state;
       startedAt = state.startedAt || startedAt;
       const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
-      messageEl.textContent = state.message || '正在准备启动环境';
+      messageEl.textContent = translateUiText(state.message || t('startup.preparing'));
       percentEl.textContent = `${percent}%`;
       fillEl.style.width = `${percent}%`;
 
@@ -372,10 +428,10 @@
         copy.className = 'copy';
         const label = document.createElement('div');
         label.className = 'label';
-        label.textContent = step.label || step.id || '';
+        label.textContent = translateUiText(step.label || step.id || '');
         const detail = document.createElement('div');
         detail.className = 'detail';
-        detail.textContent = step.detail || '';
+        detail.textContent = translateUiText(step.detail || '');
         copy.append(label, detail);
         item.appendChild(copy);
 
@@ -399,6 +455,11 @@
 
     const bridge = window.bailongma;
     if (bridge) {
+      const setFullScreenClass = (fullscreen) => {
+        document.documentElement.classList.toggle('window-fullscreen', Boolean(fullscreen));
+      };
+      bridge.onFullScreenChange?.(setFullScreenClass);
+      bridge.isFullScreen?.().then(setFullScreenClass).catch(() => {});
       bridge.getVersion?.().then((version) => {
         if (version) versionEl.textContent = `Desktop Agent ${version}`;
       }).catch(() => {});

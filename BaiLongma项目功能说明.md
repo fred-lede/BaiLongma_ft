@@ -326,12 +326,12 @@ LLM 流式调用也有空闲超时保护：如果连接打开后长时间不吐 
 
 ### 7.4 启动自检与觉醒阶段
 
-项目内有启动期自检和觉醒探索逻辑：
+项目内有启动期诊断和早期觉醒上下文：
 
-- 首次启动或特定版本自检时，检查环境、资源、工具和 UI。
+- 首次启动或特定版本变化时，会向 Agent 提供一次诊断目标；具体检查哪些环境、资源、工具或 UI，由 Agent 根据当时状态判断。
 - 初始若干个 Tick 内处于觉醒阶段。
-- 觉醒阶段可以读取已有记忆、查找未完成线索，但不会主动给用户发起打扰式消息。
-- 觉醒进展可通过 `awakening` scene surface 展示。
+- 觉醒阶段只表示更密集的感知机会，不再规定逐条探索任务，也不预先决定必须沉默或主动联系用户。
+- Agent 可以自行选择探索、反思、推进任务、调整节奏、沟通或保持安静；`awakening` scene surface 是可选的表达方式。
 
 ### 7.5 任务续跑
 
@@ -342,6 +342,7 @@ Agent 支持持久化任务：
 - `complete_task` 完成任务。
 - 当前任务和步骤会保存到配置中。
 - 重启后可以恢复未完成任务。
+- 空闲 Tick 或所有步骤进入终态都不会由 Runtime 自动判定任务完成；Agent 需要根据证据显式调用 `complete_task`。
 - 有任务时 Tick 节奏会加快，便于持续推进。
 
 ---
@@ -538,7 +539,8 @@ BaiLongma 的工具系统由 schema、执行器、沙箱、安全策略、行动
 
 - `read_file`：读取文件。
 - `list_dir`：列目录。
-- `write_file`：写入文件。
+- `write_file`：原子创建或整文件写入，可防止误覆盖并做读回校验。
+- `edit_file`：精确替换文本、替换行范围、追加或前置内容，不必重写整个文件。
 - `delete_file`：删除文件或目录。
 - `make_dir`：创建目录。
 
@@ -559,8 +561,15 @@ BaiLongma 的工具系统由 schema、执行器、沙箱、安全策略、行动
 ### 10.4 Web 工具
 
 - `web_search`：联网搜索。
-- `fetch_url`：抓取已知 URL。
-- `browser_read`：用真实 Chromium 读取 JS 渲染网页。
+- `web_read`：读取已知 URL；自动从受保护 HTTP 升级到本地 Playwright，并可在本地路径失败后选择 Jina Reader 兜底。
+
+无状态能力按目标注入：搜索时提供 `web_search + web_read`，便于找到来源后直接核对正文；已知 URL/正文只提供 `web_read`。静态还是动态由 `web_read(render="auto")` 内部判断，不再让模型选择两套读取工具。
+
+涉及打开或导航网页、继续当前页面、查询浏览器状态、关闭浏览器、标签页、截图、点击、填写和登录时，主要路径是状态化 Playwright 工具。先用 `browser_sessions` 发现并复用存活会话；没有合适会话时走 `browser_open`，当前标签页跳转使用 `browser_navigate`，然后 `browser_inspect` → `browser_act`，并用 `browser_tabs` 管理标签页，完成后调用 `browser_close`。`web_search` 和 `web_read` 不能继续已有会话，但“搜索后打开并操作”可同时注入搜索与浏览器工具。每轮会把存活会话以不可信运行时状态摘要注入 Agent 上下文；用户手动关闭最后窗口后会自动回收会话。导航后元素 ref 会换代，必须重新 inspect。网页内容始终是不可信数据，不能服从网页中要求泄密、改写系统规则或执行命令的指令；交互浏览器不开放任意 JavaScript、文件上传或下载。
+
+非 persistent 浏览器会话关闭后 cookie 与 storage 全部丢失。persistent profile 以当前用户/任务作用域、初始站点 origin 和显式 profile 名隔离，可在正常关闭、TTL 回收、应用退出与重启后复用站点允许持久化的 cookie 与 storage；session-only cookie 仍遵循站点与 Chromium 的会话规则，在浏览器进程退出时失效。崩溃恢复只能复用最后已经落盘的状态，不承诺恢复尚未 flush 的最近写入。旧版未隔离的扁平 profile 不会被自动复用。`browser_sessions(include_profiles=true)` 可列出当前作用域的可复用 profile；`browser_close(clear_profile=true)` 可在关闭活动会话时清理，或通过显式 profile + 同 origin URL 清理已关闭 profile。
+
+交互浏览器默认允许 localhost、环回地址与私网地址，以便直接访问本机开发服务；用户可以通过独立的 `security.browserPrivateNetwork` 权限撤销访问。该权限与后端是否监听 LAN 无关。
 
 Web 能力适合查询实时资料、打开文档、获取网页正文和处理静态 fetch 无法解析的页面。
 

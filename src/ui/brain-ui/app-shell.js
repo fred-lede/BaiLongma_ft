@@ -264,7 +264,7 @@ const createSettingsModal = () => `
       <!-- 侧栏导航 -->
       <nav class="settings-nav">
         <button class="settings-nav-item active" data-tab="appearance" type="button">外观</button>
-        <button class="settings-nav-item" data-tab="llm" type="button">AI 模型</button>
+        <button class="settings-nav-item" data-tab="llm" type="button">LLM 模型</button>
         <button class="settings-nav-item" data-tab="media" type="button">媒体能力</button>
         <button class="settings-nav-item" data-tab="social" type="button">社交媒体</button>
         <button class="settings-nav-item" data-tab="voice" type="button">语音对话</button>
@@ -315,7 +315,7 @@ const createSettingsModal = () => `
           </div>
         </div>
 
-        <!-- ── AI 模型 tab ── -->
+        <!-- ── LLM 模型 tab ── -->
         <div class="settings-tab" data-tab="llm">
           <div class="settings-section">
             <div class="settings-section-label">当前状态</div>
@@ -384,8 +384,46 @@ const createSettingsModal = () => `
               <p class="settings-hint">仅在确认当前端点和模型支持 Responses reasoning.effort 时开启。关闭高强度推理时发送 none，开启时发送 high。更换地址或模型后需重新选择。</p>
             </div>
             <div class="settings-row">
-              <label class="settings-label" for="settings-imagegen-model">文生圖模型</label>
+              <label class="settings-label" for="settings-image-engine">生圖引擎</label>
+              <select class="settings-select" id="settings-image-engine">
+                <option value="">自動</option>
+                <option value="comfyui">ComfyUI</option>
+                <option value="aethermesh">AetherMesh</option>
+                <option value="minimax">MiniMax</option>
+              </select>
+            </div>
+            <div class="settings-row" id="settings-imagegen-model-row">
+              <label class="settings-label" for="settings-imagegen-model">文生圖模型（AetherMesh）</label>
               <input class="settings-input" id="settings-imagegen-model" type="text" placeholder="如 x/z-image-turbo:bf16" autocomplete="off" spellcheck="false">
+            </div>
+            <div id="settings-comfyui-section" style="display:none;">
+              <div class="settings-row">
+                <label class="settings-label" for="settings-comfyui-baseurl">ComfyUI Base URL</label>
+                <input class="settings-input" id="settings-comfyui-baseurl" type="text" placeholder="如 http://122.116.209.1:8188" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="settings-row">
+                <label class="settings-label" for="settings-comfyui-checkpoint">Checkpoint 檔名</label>
+                <input class="settings-input" id="settings-comfyui-checkpoint" type="text" placeholder="如 sd_xl_base_1.0.safetensors" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="settings-row">
+                <label class="settings-label" for="settings-comfyui-workflow-path">自訂 Workflow JSON 路徑</label>
+                <input class="settings-input" id="settings-comfyui-workflow-path" type="text" placeholder="可選：API-format workflow 檔的絕對路徑" autocomplete="off" spellcheck="false">
+              </div>
+               <div class="settings-row">
+                 <label class="settings-label" for="settings-comfyui-token">Token（可選）</label>
+                 <div class="settings-secret-wrap">
+                   <input class="settings-input" id="settings-comfyui-token" type="password" placeholder="可選：代理 Basic（user:pass）或 Bearer token" autocomplete="new-password">
+                   <button class="settings-secret-toggle" id="settings-comfyui-token-toggle" type="button" aria-label="顯示 Token" title="顯示/隱藏 Token">👁</button>
+                 </div>
+               </div>
+               <div class="settings-row">
+                 <label class="settings-label" for="settings-comfyui-resolution">輸出解析度（1:1 基準）</label>
+                 <select class="settings-input" id="settings-comfyui-resolution">
+                   <option value="1024">1024（預設，FLUX 標準）</option>
+                   <option value="1536">1536（高解析）</option>
+                   <option value="2048">2048（超高解析，較慢）</option>
+                 </select>
+               </div>
             </div>
             <div class="settings-row">
               <label class="settings-label" for="settings-llm-key">API Key</label>
@@ -609,12 +647,12 @@ const createSettingsModal = () => `
               <div class="settings-row">
                 <label class="settings-label" for="voice-aethermesh-key">API Key</label>
                 <input class="settings-input" type="password" id="voice-aethermesh-key" placeholder="留空則使用 TTS 的 Key">
-                <span class="ls-status" id="voice-aethermesh-key-status"></span>
+                <span class="ls_status" id="voice-aethermesh-key-status"></span>
               </div>
               <div class="settings-row">
                 <label class="settings-label" for="voice-aethermesh-baseurl">Base URL</label>
                 <input class="settings-input" type="text" id="voice-aethermesh-baseurl" placeholder="http://192.168.1.200:8001">
-                <span class="ls-status" id="voice-aethermesh-baseurl-status"></span>
+                <span class="ls_status" id="voice-aethermesh-baseurl-status"></span>
               </div>
             </div>
           </div>
@@ -761,26 +799,6 @@ const createSettingsModal = () => `
               <p class="settings-hint">可用声音：nova · shimmer · alloy · echo · fable · onyx</p>
             </div>
 
-            <div id="tts-creds-elevenlabs" style="display:none;">
-              <div class="settings-row">
-                <label class="settings-label" for="tts-elevenlabs-key">ElevenLabs API Key</label>
-                <input class="settings-input" type="password" id="tts-elevenlabs-key" placeholder="留空则不修改">
-              </div>
-              <p class="settings-hint">免费套餐每月 10,000 字符。声音 ID 在 ElevenLabs 控制台获取。</p>
-            </div>
-
-            <div id="tts-creds-volcano" style="display:none;">
-              <div class="settings-row">
-                <label class="settings-label" for="tts-volcano-appid">AppId</label>
-                <input class="settings-input" type="text" id="tts-volcano-appid" placeholder="火山引擎 TTS AppId">
-              </div>
-              <div class="settings-row">
-                <label class="settings-label" for="tts-volcano-token">Access Token</label>
-                <input class="settings-input" type="password" id="tts-volcano-token" placeholder="留空则不修改">
-              </div>
-              <p class="settings-hint">可用声音：BV001_streaming（通用女声）· BV002_streaming（通用男声）等，在火山引擎控制台查看全部。</p>
-            </div>
-
             <div id="tts-creds-custom-openai" style="display:none;">
               <div class="settings-row">
                 <label class="settings-label" for="tts-custom-key">API Key</label>
@@ -805,6 +823,26 @@ const createSettingsModal = () => `
                 </div>
               </div>
               <p class="settings-hint">适用于任何实现 <code>POST /v1/audio/speech</code> 接口的服务。填入 API Key、Base URL 和模型名即可使用。点「刷新」从远端自动拉取模型列表和已注册的声音 ID。</p>
+            </div>
+
+            <div id="tts-creds-elevenlabs" style="display:none;">
+              <div class="settings-row">
+                <label class="settings-label" for="tts-elevenlabs-key">ElevenLabs API Key</label>
+                <input class="settings-input" type="password" id="tts-elevenlabs-key" placeholder="留空则不修改">
+              </div>
+              <p class="settings-hint">免费套餐每月 10,000 字符。声音 ID 在 ElevenLabs 控制台获取。</p>
+            </div>
+
+            <div id="tts-creds-volcano" style="display:none;">
+              <div class="settings-row">
+                <label class="settings-label" for="tts-volcano-appid">AppId</label>
+                <input class="settings-input" type="text" id="tts-volcano-appid" placeholder="火山引擎 TTS AppId">
+              </div>
+              <div class="settings-row">
+                <label class="settings-label" for="tts-volcano-token">Access Token</label>
+                <input class="settings-input" type="password" id="tts-volcano-token" placeholder="留空则不修改">
+              </div>
+              <p class="settings-hint">可用声音：BV001_streaming（通用女声）· BV002_streaming（通用男声）等，在火山引擎控制台查看全部。</p>
             </div>
 
             <div id="tts-creds-aethermesh" style="display:none;">
@@ -861,15 +899,21 @@ const createSettingsModal = () => `
                 </select>
               </div>
               <div class="settings-row">
-                <label class="settings-label" for="tts-aethermesh-translate">翻译后合成</label>
-                <input type="checkbox" id="tts-aethermesh-translate" class="settings-checkbox" />
+                <label class="settings-label" for="tts-response-language">回复语言</label>
+                <select class="settings-input" id="tts-response-language">
+                  <option value="auto">自动（跟随输入语言）</option>
+                  <option value="zh-cn">中文（简体）</option>
+                  <option value="zh-tw">中文（繁体）</option>
+                  <option value="en">English</option>
+                  <option value="ja">日本語</option>
+                  <option value="ko">한국어</option>
+                  <option value="es">Español</option>
+                </select>
               </div>
-              <p class="settings-hint">AetherMesh 本地语音克隆服务。点「刷新」从服务端获取已注册声音列表；点「注册」可克隆新声音。</p>
             </div>
 
             <div class="settings-row" style="margin-top:8px;">
               <button class="settings-save-btn" id="tts-test-btn" type="button" style="padding:4px 12px;font-size:12px;">试听</button>
-              <button class="settings-save-btn" id="tts-translate-test-btn" type="button" style="padding:4px 12px;font-size:12px;margin-left:6px;">翻译试听</button>
               <span id="tts-test-status" style="color:var(--ink2);font-size:12px;margin-left:8px;"></span>
             </div>
           </div>
@@ -882,6 +926,11 @@ const createSettingsModal = () => `
                 <option value="zh-CN">中文（普通话）</option>
                 <option value="en-US">English (US)</option>
                 <option value="ug-CN">ئۇيغۇرچە（维吾尔语）</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+                <option value="es">Español</option>
               </select>
             </div>
             <p class="settings-hint">维吾尔语由科大讯飞 RTASR 提供，需在讯飞控制台单独开通维语权限。</p>

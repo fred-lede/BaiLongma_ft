@@ -15,21 +15,7 @@ import { ensureLanTlsCertificates } from './lan-access.js'
 import { paths } from './paths.js'
 import path from 'node:path'
 import { createCloudASRSession } from './voice/cloud-asr.js'
-import { getHotspots, setHotspotPanelState, getHotspotPanelState } from './hotspots.js'
-import { getWorldcup, setWorldcupPanelState, getWorldcupPanelState } from './worldcup.js'
-import { getPersonCard, setPersonCardPanelState, getPersonCardPanelState, setPersonCardVoice, setPersonCardLanguage, getPersonCardLanguage } from './person-cards.js'
-import { setDocPanelState, getDocPanelState, DOC_TOPICS } from './docs.js'
-import { getTraces, getTrace, clearTraces, getTraceStatus } from './runtime/turn-trace.js'
-import { getTerminalStreamSnapshot } from './terminal-stream.js'
-import { getSelfEvolutionSnapshot } from './memory/self-evolution.js'
-import { markdownImage, mimeFromChatMediaExt, persistChatMediaDataUrl } from './chat-media.js'
-import { isRunning } from './control.js'
-import { isSocialWebhookPath, handleSocialWebhook } from './social/webhooks.js'
-import { getFeishuStatus } from './social/feishu-ws.js'
-import { logoutClawbot } from './social/wechat-clawbot.js'
-import { jsonResponse, isPathInside, readJsonBody, contentTypeFor } from './api/utils.js'
-import { appendInboundChatMediaMarkdown } from './api/inbound-media.js'
-import { getAgentName } from './api/agent.js'
+import { jsonResponse } from './api/utils.js'
 import { handleActivationRoutes } from './api/routes/activation.js'
 import { createPreparedActivationStore } from './api/activation-draft.js'
 import { handleAdminRoutes } from './api/routes/admin.js'
@@ -56,10 +42,6 @@ import {
 
 export { emitEvent }
 
-const INDEX_PATH = paths.indexHtml
-const BRAIN_UI_ASSET_ROOT = paths.brainUiAssetRoot
-const SCENE_SHELL_ASSET_ROOT = path.join(paths.resourcesDir, 'src', 'ui', 'scene-shell')
-const D3_VENDOR_PATH = path.join(paths.resourcesDir, 'node_modules', 'd3', 'dist', 'd3.min.js')
 const DEFAULT_API_HOST = '127.0.0.1'
 
 function getTlsOptions() {
@@ -415,7 +397,7 @@ export function startAPI(port = 3721, {
       if (await handleSocialRoutes(req, res, url, routeContext)) return
 
       if (await dispatchHttpRoutes(req, res, url, routeContext)) return
-    jsonResponse(res, 404, { error: 'not found' })
+      jsonResponse(res, 404, { error: 'not found' })
     } catch (err) {
       console.error('[API] request failed:', err)
       if (!res.headersSent) jsonResponse(res, 500, { ok: false, error: err.message || 'internal error' })

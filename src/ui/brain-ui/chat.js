@@ -45,7 +45,6 @@ export function friendlyChannelLabel(channel) {
   if (c === "WECOM") return "WeCom";
   if (c === "DISCORD") return "Discord";
   if (c === "FEISHU") return "Feishu";
-  if (c === "TELEGRAM") return "Telegram";
   return "";
 }
 
@@ -416,7 +415,7 @@ export function initChat({
           const isExternal =
             r.role === "user"
             && ((channel && channel !== "TUI" && channel !== "API" && channel !== "SYSTEM" && channel !== "REMINDER" && channel !== "APP_SIGNAL" && channel !== "VOICE" && channel !== "语音识别")
-                || /^(wechat|discord|feishu|wecom|telegram):/i.test(r.from_id || ""));
+                || /^(wechat|discord|feishu|wecom):/i.test(r.from_id || ""));
           if (isExternal) {
             const label = friendlyChannelLabel(r.channel) || r.from_id;
             return { role: "external", text: r.content, label, messageId: r.id, timestamp: r.timestamp };
@@ -442,12 +441,6 @@ export function initChat({
     if (chatPinned || (hasPendingJarvisMessage && !pendingMessageDismissed) || isTyping() || isHoveringChat()) return;
     if (closeTimer) clearTimeout(closeTimer);
     closeTimer = setTimeout(closeChat, ms);
-  }
-
-  function setPendingJarvis(pending) {
-    hasPendingJarvisMessage = pending;
-    pendingMessageDismissed = !pending;
-    chatHistory.classList.toggle('jarvis-thinking', pending);
   }
 
   function addMsg(role, text, options = {}) {
@@ -1150,7 +1143,7 @@ export function initChat({
     // 输入法中的 Enter/方向键用于确认或选择候选，不能触发发送或斜杠菜单。
     if (isImeComposing(event, compositionActive)) return;
     if (handleSlashKeydown(event)) return;
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       send();
     }
@@ -1360,7 +1353,8 @@ export function initChat({
     div.appendChild(createMarkdownBody(""));
     chatMessages.appendChild(div);
     liveEl = div;
-    setPendingJarvis(true)
+    hasPendingJarvisMessage = true;
+    pendingMessageDismissed = false;
     if (alert) playJarvisAlert();
     openChat();
     scrollChatToBottomIfFollowing(shouldScrollToBottom);

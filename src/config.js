@@ -848,16 +848,18 @@ const VOICE_PROVIDER_ALIASES = {
   bytedance: 'volcengine',
   iflytek: 'xunfei',
 }
-const VOICE_PROVIDERS = new Set(['local', 'aliyun', 'volcengine', 'tencent', 'xunfei'])
+const VOICE_PROVIDERS = new Set(['local', 'aliyun', 'volcengine', 'tencent', 'xunfei', 'aethermesh'])
 const VOICE_PROVIDER_KEYS = {
   local: ['lang', 'macosRecognitionMode'],
   aliyun: ['aliyunApiKey', 'aliyunAsrModel'],
   tencent: ['tencentSecretId', 'tencentSecretKey', 'tencentAppId'],
   xunfei: ['xunfeiAppId', 'xunfeiApiKey', 'xunfeiApiSecret'],
   volcengine: ['volcAsrApiKey', 'volcAsrAppKey', 'volcAsrAccessKey', 'volcAsrResourceId'],
+  aethermesh: ['aethermeshKey', 'aethermeshBaseURL', 'aethermeshAsrModel'],
 }
 const VOICE_CONFIG_KEYS = [
   'voiceProvider',
+  'lang',
   ...Object.values(VOICE_PROVIDER_KEYS).flat(),
 ]
 const VOICE_KEY_PROVIDER = new Map(
@@ -1163,6 +1165,13 @@ export const config = {
   // （DeepSeek 为 low，OpenAI 为 none）。默认低强度——只有用户显式开启才使用 high。
   // 不是 runtime 按难度替模型决定开关 reasoning（那条路 index.js 已注释外掉）。
   thinking: false,
+  imageGenModel: '',
+  imageEngine: '',
+   comfyuiBaseURL: 'http://122.116.209.1:8188',
+   comfyuiCheckpoint: '',
+   comfyuiWorkflowPath: '',
+   comfyuiToken: '',
+   comfyuiResolution: '1024',
   contextWindow: {
     chatMessageLimit: DEFAULT_CONTEXT_MESSAGE_LIMIT,
     toolCallLimit: DEFAULT_CONTEXT_TOOL_LIMIT,
@@ -1195,6 +1204,27 @@ if (parsedConfig) {
   // 缺字段（旧版升级 / 未开启过）按默认 false 处理 —— 无需 schema 迁移。
   if (typeof parsedConfig.thinking === 'boolean') {
     config.thinking = parsedConfig.thinking
+  }
+  if (typeof parsedConfig.imageGenModel === 'string') {
+    config.imageGenModel = parsedConfig.imageGenModel
+  }
+  if (typeof parsedConfig.imageEngine === 'string') {
+    config.imageEngine = parsedConfig.imageEngine
+  }
+  if (typeof parsedConfig.comfyuiBaseURL === 'string') {
+    config.comfyuiBaseURL = parsedConfig.comfyuiBaseURL
+  }
+  if (typeof parsedConfig.comfyuiCheckpoint === 'string') {
+    config.comfyuiCheckpoint = parsedConfig.comfyuiCheckpoint
+  }
+  if (typeof parsedConfig.comfyuiWorkflowPath === 'string') {
+    config.comfyuiWorkflowPath = parsedConfig.comfyuiWorkflowPath
+  }
+  if (typeof parsedConfig.comfyuiToken === 'string') {
+    config.comfyuiToken = parsedConfig.comfyuiToken
+  }
+  if (typeof parsedConfig.comfyuiResolution === 'string') {
+    config.comfyuiResolution = parsedConfig.comfyuiResolution
   }
   if (parsedConfig.contextWindow && typeof parsedConfig.contextWindow === 'object') {
     const chatMessageLimit = Number(parsedConfig.contextWindow.chatMessageLimit)
@@ -1618,6 +1648,27 @@ export async function saveLLMSettings({ provider, apiKey, model, baseURL, apiFor
   const trimmedKey = String(apiKey || '').trim()
   const stored = resolveStoredLlmForProvider(p)
   const nextApiFormat = normalizeLLMApiFormat(apiFormat === undefined ? stored?.apiFormat : apiFormat)
+
+  const imageFields = {
+    imageGenModel,
+    imageEngine,
+    comfyuiBaseURL,
+    comfyuiCheckpoint,
+    comfyuiWorkflowPath,
+    comfyuiToken,
+    comfyuiResolution,
+  }
+  const hasImageFields = Object.values(imageFields).some(v => v !== undefined)
+  if (hasImageFields) {
+    const existing = readExistingStoredConfig()
+    for (const [key, val] of Object.entries(imageFields)) {
+      if (val === undefined) continue
+      const trimmed = String(val ?? '').trim()
+      existing[key] = trimmed
+      config[key] = trimmed
+    }
+    writeStoredConfig(existing)
+  }
 
   if (p === 'custom') {
     const nextKey = trimmedKey || stored?.apiKey || 'none'
@@ -2087,8 +2138,8 @@ const TTS_CONFIG_KEYS = [
   'openaiTtsKey', 'openaiTtsBaseURL',
   'elevenLabsKey',
   'volcanoAppId', 'volcanoToken',
-  'customTtsKey', 'customTtsBaseURL', 'customTtsModel',
-  'aethermeshKey', 'aethermeshBaseURL', 'aethermeshLanguage', 'aethermeshTtsTranslate', 'aethermeshImageModel',
+  'customOpenaiKey', 'customOpenaiBaseURL', 'customOpenaiModel',
+  'aethermeshKey', 'aethermeshBaseURL', 'aethermeshLanguage', 'responseLanguage', 'aethermeshImageModel',
 ]
 
 export function getTTSConfig() {
@@ -2109,12 +2160,13 @@ export function getTTSConfig() {
     elevenLabsKey:   { configured: !!(stored.elevenLabsKey) },
     volcanoAppId:    { configured: !!(stored.volcanoAppId), value: stored.volcanoAppId || '' },
     volcanoToken:    { configured: !!(stored.volcanoToken) },
-    customTtsKey:    { configured: !!(stored.customTtsKey) },
-    customTtsBaseURL: stored.customTtsBaseURL || '',
-    customTtsModel:   stored.customTtsModel || '',
-    aethermeshKey:   { configured: !!(stored.aethermeshKey || voiceStored.aethermeshKey) },
-    aethermeshBaseURL: stored.aethermeshBaseURL || voiceStored.aethermeshBaseURL || 'http://192.168.1.200:8001',
+    customOpenaiKey: { configured: !!(stored.customOpenaiKey), value: stored.customOpenaiKey || '' },
+    customOpenaiBaseURL: stored.customOpenaiBaseURL || '',
+    customOpenaiModel: stored.customOpenaiModel || '',
+    aethermeshKey:   { configured: !!(stored.aethermeshKey || voiceStored.aethermeshKey), value: (stored.aethermeshKey || voiceStored.aethermeshKey) || '' },
+    aethermeshBaseURL: stored.aethermeshBaseURL || voiceStored.aethermeshBaseURL || fallbackBaseURL,
     aethermeshLanguage: stored.aethermeshLanguage || 'zh-cn',
+    responseLanguage: stored.responseLanguage || 'auto',
     aethermeshImageModel: stored.aethermeshImageModel || 'x/z-image-turbo:bf16',
   }
 }
@@ -2125,6 +2177,7 @@ export function getTTSCredentials() {
   let voiceStored = {}
   try { stored = JSON.parse(fs.readFileSync(paths.configFile, 'utf-8'))?.tts || {} } catch {}
   try { voiceStored = JSON.parse(fs.readFileSync(paths.configFile, 'utf-8'))?.voice || {} } catch {}
+  const fallbackBaseURL = voiceStored.aethermeshBaseURL || 'http://192.168.1.200:8001'
   return {
     provider:       stored.ttsProvider  || DEFAULT_TTS_PROVIDER,
     voiceId:        stored.ttsVoiceId   || DEFAULT_DOUBAO_VOICE_ID,
@@ -2139,12 +2192,13 @@ export function getTTSCredentials() {
     elevenLabsKey:  stored.elevenLabsKey || '',
     volcanoAppId:   stored.volcanoAppId  || '',
     volcanoToken:   stored.volcanoToken  || '',
-    customTtsKey:   stored.customTtsKey  || '',
-    customTtsBaseURL: stored.customTtsBaseURL || '',
-    customTtsModel: stored.customTtsModel || '',
-    aethermeshKey:   stored.aethermeshKey || voiceStored.aethermeshKey || '',
-    aethermeshBaseURL: stored.aethermeshBaseURL || voiceStored.aethermeshBaseURL || 'http://192.168.1.200:8001',
+    customOpenaiKey: stored.customOpenaiKey || '',
+    customOpenaiBaseURL: stored.customOpenaiBaseURL || '',
+    customOpenaiModel: stored.customOpenaiModel || '',
+    aethermeshKey:   (typeof stored.aethermeshKey === 'string' && stored.aethermeshKey.trim()) ? stored.aethermeshKey : (voiceStored.aethermeshKey || ''),
+    aethermeshBaseURL: stored.aethermeshBaseURL || voiceStored.aethermeshBaseURL || fallbackBaseURL,
     aethermeshLanguage: stored.aethermeshLanguage || 'zh-cn',
+    responseLanguage: stored.responseLanguage || 'auto',
     aethermeshImageModel: stored.aethermeshImageModel || 'x/z-image-turbo:bf16',
   }
 }
@@ -2155,6 +2209,10 @@ export function setTTSConfig(updates) {
   const next = { ...current }
   for (const [key, val] of Object.entries(updates)) {
     if (!TTS_CONFIG_KEYS.includes(key)) continue
+    if (key === 'responseLanguage') {
+      next[key] = ['auto', 'zh-cn', 'zh-tw', 'en', 'ja', 'ko', 'es'].includes(val) ? val : 'auto'
+      continue
+    }
     const trimmed = settingText(val, key)
     if (trimmed) next[key] = trimmed
     else delete next[key]

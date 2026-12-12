@@ -2480,6 +2480,29 @@ function handle({ type, data = {}, ts = null }) {
         audioEl.play().catch(() => {});
       }
       break;
+    case "image_created":
+      if (data.urls && isUiClientTarget(data)) {
+        // 在聊天中显示生成的图片
+        const urls = Array.isArray(data.urls) ? data.urls : [data.urls];
+        const messageDiv = document.createElement("div");
+        messageDiv.style.cssText = "margin: 8px 0; text-align: center;";
+        urls.forEach(url => {
+          const img = document.createElement("img");
+          // 图片路径是相对根目录的，不是相对于 /api/ 的
+          img.src = url.startsWith('/') ? url : '/' + url;
+          img.className = 'msg-image';
+          img.style.cssText = "max-width: 100%; max-height: 400px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.1);";
+          img.alt = "Generated image";
+          messageDiv.appendChild(img);
+        });
+        // 将图片插入到 chatMessages 区域
+        const chatArea = document.getElementById("chat-messages");
+        if (chatArea) {
+          chatArea.appendChild(messageDiv);
+          chatArea.scrollTop = chatArea.scrollHeight;
+        }
+      }
+      break;
     case "tts_reply":
       if (data.text && isUiClientTarget(data)) playTTSReply(data.text);
       break;

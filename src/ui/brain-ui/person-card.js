@@ -1,6 +1,5 @@
 ﻿import { apiUrl } from './api-client.js';
 import { createPersonCardPanel } from './person-card-panel.js';
-import { t, translateUiText } from './i18n/index.js';
 
 let personCardActive = false;
 let currentCard = null;
@@ -46,6 +45,138 @@ function mountPersonCardPanel() {
   panel.querySelector('#pc-exit-btn')?.addEventListener('click', () => {
     setPersonCardMode(false, { source: 'brain-ui' });
   });
+
+  const voiceInput = panel.querySelector('#pc-voice-id');
+  const cloneBtn = panel.querySelector('#pc-clone-voice-btn');
+  const cloneFile = panel.querySelector('#pc-clone-file');
+  const testBtn = panel.querySelector('#pc-test-voice-btn');
+  const cloneStatus = panel.querySelector('#pc-clone-status');
+  const langSelect = panel.querySelector('#pc-language');
+
+  function showCloneStatus(msg, isError = false) {
+    if (!cloneStatus) return;
+    cloneStatus.textContent = msg;
+    cloneStatus.style.color = isError ? '#e05050' : 'var(--ink2)';
+    if (!isError) setTimeout(() => { cloneStatus.textContent = ''; }, 4000);
+  }
+
+  async function saveVoiceId(voiceId) {
+    if (!currentCard?.name || !voiceId) return;
+    try {
+      await fetch(apiUrl('/person-card/voice'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: currentCard.name, voiceId }),
+      });
+      currentCard.preferredVoice = voiceId;
+    } catch (err) {
+      console.warn('[PersonCard] 保存声音失败:', err.message);
+    }
+  }
+
+  if (voiceInput) {
+    voiceInput.addEventListener('change', () => {
+      const vid = voiceInput.value.trim();
+      if (vid) saveVoiceId(vid);
+    });
+  }
+
+  async function saveLanguage(language) {
+    if (!currentCard?.name) return;
+    try {
+      await fetch(apiUrl('/person-card/language'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: currentCard.name, language }),
+      });
+      currentCard.preferredLanguage = language;
+    } catch (err) {
+      console.warn('[PersonCard] 保存语言失败:', err.message);
+    }
+  }
+
+  if (langSelect) {
+    langSelect.addEventListener('change', () => {
+      saveLanguage(langSelect.value);
+    });
+  }
+
+  if (cloneBtn && cloneFile) {
+    cloneBtn.addEventListener('click', () => cloneFile.click());
+    cloneFile.addEventListener('change', async () => {
+      const file = cloneFile.files?.[0];
+      if (!file) return;
+      showCloneStatus('上传中…');
+      cloneBtn.disabled = true;
+      try {
+        const formData = new FormData();
+        const voiceName = voiceInput?.value?.trim() || ('clone-' + Date.now());
+        formData.append('name', voiceName);
+        formData.append('file', file);
+        const res = await fetch(apiUrl('/person-card/clone-voice'), {
+          method: 'POST',
+          body: formData,
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || '克隆失败');
+        const voiceId = data.voice_id;
+        if (voiceInput) voiceInput.value = voiceId;
+        showCloneStatus(`克隆成功：${voiceId}`);
+        saveVoiceId(voiceId);
+      } catch (err) {
+        showCloneStatus(err.message, true);
+      } finally {
+        cloneBtn.disabled = false;
+        cloneFile.value = '';
+      }
+    });
+  }
+
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      const vid = voiceInput?.value?.trim();
+      if (!vid || !currentCard?.name) { showCloneStatus('请先输入或克隆声音 ID', true); return; }
+      showCloneStatus('试听中…');
+      testBtn.disabled = true;
+      try {
+        await saveVoiceId(vid);
+        let ttsLang = 'zh-tw';
+        try {
+          const cfgResp = await fetch(apiUrl('/settings/tts'));
+          if (cfgResp.ok) {
+            const cfg = await cfgResp.json();
+            ttsLang = cfg?.tts?.aethermeshLanguage || 'zh-cn';
+          }
+        } catch {}
+        const testText = ttsLang.startsWith('en')
+          ? `Hello, this is a voice test for ${currentCard.name}.`
+          : ttsLang.startsWith('es')
+            ? `Hola, esta es una prueba de voz para ${currentCard.name}.`
+            : ttsLang.startsWith('ja')
+              ? `こんにちは、${currentCard.name}さんの音声テストです。`
+              : ttsLang.startsWith('ko')
+                ? `안녕하세요, ${currentCard.name}님의 음성 테스트입니다.`
+                : `你好，这是为 ${currentCard.name} 设定的声音试听。`;
+        const ttsResp = await fetch(apiUrl('/tts/stream'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: testText, voiceId: vid, language: ttsLang }),
+        });
+        if (!ttsResp.ok) throw new Error(`HTTP ${ttsResp.status}`);
+        const blob = await ttsResp.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.onended = () => { URL.revokeObjectURL(url); showCloneStatus(''); };
+        audio.play();
+        showCloneStatus('播放中…');
+      } catch (err) {
+        showCloneStatus(`试听失败: ${err.message}`, true);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+  }
+
   return panel;
 }
 
@@ -135,12 +266,12 @@ function formatUpdatedAt(value) {
 
 function avatarLabel(name = '') {
   const value = String(name || '').trim();
-  if (!value) return t('person.avatarFallback');
+  if (!value) return '人';
   const latinWords = value.split(/\s+/).filter(Boolean);
   if (latinWords.length > 1 && latinWords.every(word => /^[A-Za-z]/.test(word))) {
     return latinWords.slice(0, 2).map(word => word[0].toUpperCase()).join('');
   }
-  return [...value.replace(/\s+/g, '')][0] || t('person.avatarFallback');
+  return [...value.replace(/\s+/g, '')][0] || '人';
 }
 
 function setText(id, text) {
@@ -164,7 +295,7 @@ function setHeroImage(src = '', name = '') {
 
 async function findPersonImage(name = '') {
   const query = String(name || '').trim();
-  if (!query || [t('person.card'), t('person.unknown'), '人物卡片', '未知人物'].includes(query)) return '';
+  if (!query || query === '人物卡片' || query === '未知人物') return '';
   const summaryEndpoints = [
     `https://zh.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query)}`,
     `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query)}`,
@@ -217,11 +348,11 @@ function scheduleHeroImageLookup(card = {}) {
 function renderPersonCard(card = {}) {
   currentCard = card;
   if (!$('person-card-panel')) return;
-  const name = String(card.name || t('person.unknown')).trim();
+  const name = String(card.name || '未知人物').trim();
   setText('pc-name', name);
-  setText('pc-title', translateUiText(card.title || t('person.card')));
-  setText('pc-summary', translateUiText(card.summary || t('person.noSummary')));
-  setText('pc-source', t('person.source', { source: translateUiText(card.source || t('person.card')) }));
+  setText('pc-title', card.title || '人物卡片');
+  setText('pc-summary', card.summary || '暂无简介。');
+  setText('pc-source', `来源：${card.source || '人物卡片'}`);
   setText('pc-updated', formatUpdatedAt(card.updatedAt));
   scheduleHeroImageLookup(card);
 
@@ -238,7 +369,7 @@ function renderPersonCard(card = {}) {
     knownList.innerHTML = '';
     if (!knownFor.length) {
       const li = document.createElement('li');
-      li.textContent = t('person.noIdentifiers');
+      li.textContent = '暂无代表作品或识别点';
       knownList.appendChild(li);
     } else {
       for (const item of knownFor.slice(0, 6)) {
@@ -343,9 +474,9 @@ export function setPersonCardMode(visible, { source = 'brain-ui', card = null } 
   }
 
   const nextCard = card || currentCard || {
-    name: t('person.card'),
-    title: t('person.standby'),
-    summary: t('person.intro'),
+    name: '人物卡片',
+    title: '待命',
+    summary: '当你不认识某位公众人物时，Longma 会在这里弹出一张简短人物卡片。',
     knownFor: [],
     tags: ['standby'],
     source: 'standby',
@@ -421,10 +552,10 @@ export async function showPersonCardByName(name, { source = 'brain-ui' } = {}) {
       source,
       card: {
         name: query,
-        title: t('person.card'),
-        summary: t('person.noData'),
+        title: '人物卡片',
+        summary: '暂时没有资料。可以让 Longma 补充这个人的身份和代表作品。',
         knownFor: [],
-        tags: [t('person.needsDetails')],
+        tags: ['待补充'],
         source: 'fallback',
         updatedAt: new Date().toISOString(),
       },
@@ -434,146 +565,9 @@ export async function showPersonCardByName(name, { source = 'brain-ui' } = {}) {
 
 
 export function initPersonCard() {
-  renderPersonCard(currentCard || {
-    name: '人物卡片',
-    title: '待命',
-    summary: '当你不认识某位公众人物时，Longma 会在这里弹出一张简短人物卡片。',
-    knownFor: [],
-    tags: ['standby'],
-    source: 'standby',
-  });
-
-  const exitBtn = $('pc-exit-btn');
-  if (exitBtn) exitBtn.addEventListener('click', () => setPersonCardMode(false, { source: 'brain-ui' }));
-
-  const voiceInput = $('pc-voice-id');
-  const cloneBtn = $('pc-clone-voice-btn');
-  const cloneFile = $('pc-clone-file');
-  const testBtn = $('pc-test-voice-btn');
-  const cloneStatus = $('pc-clone-status');
-
-  function showCloneStatus(msg, isError = false) {
-    if (!cloneStatus) return;
-    cloneStatus.textContent = msg;
-    cloneStatus.style.color = isError ? '#e05050' : 'var(--ink2)';
-    if (!isError) setTimeout(() => { cloneStatus.textContent = ''; }, 4000);
-  }
-
-  async function saveVoiceId(voiceId) {
-    if (!currentCard?.name || !voiceId) return;
-    try {
-      await fetch(apiUrl('/person-card/voice'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: currentCard.name, voiceId }),
-      });
-      currentCard.preferredVoice = voiceId;
-    } catch (err) {
-      console.warn('[PersonCard] 保存声音失败:', err.message);
-    }
-  }
-
-  if (voiceInput) {
-    voiceInput.addEventListener('change', () => {
-      const vid = voiceInput.value.trim();
-      if (vid) saveVoiceId(vid);
-    });
-  }
-
-  async function saveLanguage(language) {
-    if (!currentCard?.name) return;
-    try {
-      await fetch(apiUrl('/person-card/language'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: currentCard.name, language }),
-      });
-      currentCard.preferredLanguage = language;
-    } catch (err) {
-      console.warn('[PersonCard] 保存语言失败:', err.message);
-    }
-  }
-
-  const langSelect = $('pc-language');
-  if (langSelect) {
-    langSelect.addEventListener('change', () => {
-      saveLanguage(langSelect.value);
-    });
-  }
-
-  if (cloneBtn && cloneFile) {
-    cloneBtn.addEventListener('click', () => cloneFile.click());
-    cloneFile.addEventListener('change', async () => {
-      const file = cloneFile.files?.[0];
-      if (!file) return;
-      showCloneStatus('上传中…');
-      cloneBtn.disabled = true;
-      try {
-        const formData = new FormData();
-        // Generate a default name from the voice input label or timestamp
-        const voiceName = voiceInput?.value?.trim() || ('clone-' + Date.now());
-        formData.append('name', voiceName);
-        formData.append('file', file);  // AetherMesh API expects "file", not "audio"
-        const res = await fetch(apiUrl('/person-card/clone-voice'), {
-          method: 'POST',
-          body: formData,
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '克隆失败');
-        const voiceId = data.voice_id;
-        if (voiceInput) voiceInput.value = voiceId;
-        showCloneStatus(`克隆成功：${voiceId}`);
-        saveVoiceId(voiceId);
-      } catch (err) {
-        showCloneStatus(err.message, true);
-      } finally {
-        cloneBtn.disabled = false;
-        cloneFile.value = '';
-      }
-    });
-  }
-
-  if (testBtn) {
-    testBtn.addEventListener('click', async () => {
-      const vid = voiceInput?.value?.trim();
-      if (!vid || !currentCard?.name) { showCloneStatus('请先输入或克隆声音 ID', true); return; }
-      showCloneStatus('试听中…');
-      testBtn.disabled = true;
-      try {
-        await saveVoiceId(vid);
-        let ttsLang = 'zh-tw';
-        try {
-          const cfgResp = await fetch(apiUrl('/settings/tts'));
-          if (cfgResp.ok) {
-            const cfg = await cfgResp.json();
-            ttsLang = cfg?.tts?.aethermeshLanguage || 'zh-cn';
-          }
-        } catch {}
-        const testText = ttsLang.startsWith('en')
-          ? `Hello, this is a voice test for ${currentCard.name}.`
-          : ttsLang.startsWith('es')
-            ? `Hola, esta es una prueba de voz para ${currentCard.name}.`
-            : ttsLang.startsWith('ja')
-              ? `こんにちは、${currentCard.name}さんの音声テストです。`
-              : ttsLang.startsWith('ko')
-                ? `안녕하세요, ${currentCard.name}님의 음성 테스트입니다.`
-                : `你好，这是为 ${currentCard.name} 设定的声音试听。`;
-        const ttsResp = await fetch(apiUrl('/tts/stream'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: testText, voiceId: vid, language: ttsLang }),
-        });
-        if (!ttsResp.ok) throw new Error(`HTTP ${ttsResp.status}`);
-        const blob = await ttsResp.blob();
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        audio.onended = () => { URL.revokeObjectURL(url); showCloneStatus(''); };
-        audio.play();
-        showCloneStatus('播放中…');
-      } catch (err) {
-        showCloneStatus(`试听失败: ${err.message}`, true);
-      } finally {
-        testBtn.disabled = false;
-      }
-    });
-  }}
+  clearPersonCardTimers();
+  personCardActive = false;
+  currentCard = null;
+  personCardAwaitingAssistantSummary = false;
+  destroyPersonCardPanel();
+}

@@ -8,7 +8,7 @@ import {
   updateConversationDeliveryStatus,
   findUnansweredDeliveredOutbound,
 } from '../db.js'
-import { emitEvent } from './events.js'
+import { emitEvent } from '../events.js'
 import { dispatchSocialMessage } from '../social/dispatch.js'
 import { lookupReplyTarget, normalizeChannel, suggestProactiveChannel, isVoiceChannel } from '../identity.js'
 import { sanitizeAssistantReplyForDelivery } from './markers.js'
@@ -76,16 +76,10 @@ export function recordOutboundFailure({ toId, channel, externalTargetId, content
   return failure
 }
 
-function claimOutbound({ toId, channel, externalTargetId, content, turnId = '' }) {
+function claimOutbound({ toId, channel, externalTargetId, content }) {
   const now = Date.now()
   pruneOutboundClaims(now)
-  // This lock prevents two delivery paths inside one turn (explicit send and
-  // runtime fallback) from racing. Identical answers to two distinct user
-  // turns are legitimate and must not suppress one another.
-  const key = JSON.stringify([
-    createOutboundAttemptKey({ toId, channel, externalTargetId, content }),
-    String(turnId || ''),
-  ])
+  const key = createOutboundAttemptKey({ toId, channel, externalTargetId, content })
   if (recentOutboundClaims.has(key)) return false
   recentOutboundClaims.set(key, now)
   return true
@@ -121,9 +115,6 @@ function makeDeliverySuccess({
   skipped = '',
   deliveredAt = '',
 } = {}) {
-  // These fields describe transport only. Ordinary send_message delivery is
-  // never a tool-loop termination signal; self-delivering terminal tools use
-  // the separate, explicit terminal_delivery protocol.
   return JSON.stringify({
     ok: true,
     tool: 'send_message',
@@ -341,15 +332,13 @@ export async function deliverMessage({ target_id, content = '', channel = 'AUTO'
     recordOutboundFailure({ toId: resolvedId, channel: requestedChannel, externalTargetId: '', content: outboundContent, reason: delivery.error })
     return makeDeliveryFailure({ targetId: resolvedId, channel: requestedChannel, error: 'delivery_route_unavailable', reason: delivery.error })
   }
-  // 本地 TUI 可直接渲染已持久化的 /media/chat markdown；外部通道目前只有
-  // 微信 ClawBot 具备二进制上传实现，Telegram 媒体走 markdown 图片 URL 提取。
-  if (media && !delivery.isLocal && (!delivery.externalTargetId || !/^wechat:clawbot:/i.test(delivery.externalTargetId))) {
-    const resolvedTarget = delivery.externalTargetId || 'unknown'
-    return `错误：媒体消息当前仅支持微信 ClawBot（wechat:clawbot:*），当前解析目标为 ${resolvedTarget}`
+  if (media && (delivery.isLocal || !delivery.externalTargetId)) {
+    const resolvedTarget = delivery.externalTargetId || (delivery.isLocal ? 'TUI' : 'unknown')
+    return `错误：媒体消息当前仅支持微信 ClawBot（wechat:clawbot:*）与 Telegram，但解析目标为 ${resolvedTarget}`
   }
-  // 媒體發送到 Telegram：透過 markdown 圖片 URL 提取（見 telegram.js sendTelegramMessage）
-  if (media && !delivery.isLocal && !delivery.externalTargetId) {
-    return `错误：媒体消息当前仅支持微信 ClawBot（wechat:clawbot:*）和 Telegram，但未找到外部目标 ID`
+  if (media && !/^wechat:clawbot:/i.test(delivery.externalTargetId) && delivery.deliveryChannel?.toUpperCase() !== 'TELEGRAM') {
+    const resolvedTarget = delivery.externalTargetId || 'unknown'
+    return `错误：媒体消息当前仅支持微信 ClawBot（wechat:clawbot:*）与 Telegram，但解析目标为 ${resolvedTarget}`
   }
   // 媒体发送支持：Telegram 已在 sendTelegramMessage 中通过 markdown 图片 URL 提取处理（见 telegram.js sendTelegramMessage 实现）
   // WeChat ClawBot 也已支持。无需额外 externalTargetId 平台检查。
@@ -395,7 +384,6 @@ export async function deliverMessage({ target_id, content = '', channel = 'AUTO'
     channel: channelLabel,
     externalTargetId: delivery.externalTargetId || '',
     content: outboundContent,
-    turnId: context.replyTurnId || context.turnId || '',
   })) {
     return makeDeliveryFailure({
       targetId: resolvedId,

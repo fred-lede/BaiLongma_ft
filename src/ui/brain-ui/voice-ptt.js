@@ -17,9 +17,6 @@ export function shouldHandlePttKeyEvent(event, messageInput = null) {
   if (event?.isComposing) return false;
 
   const target = event?.target;
-  // 保留设置按钮等控件的原生空格键操作，避免误触发开麦。
-  if (['BUTTON', 'SELECT', 'A'].includes(target?.tagName)
-    || target?.closest?.('button, select, a[href], [role="button"]')) return false;
   const isTypingTarget = Boolean(
     target
     && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable),
@@ -145,9 +142,8 @@ export function createPttController(core, { toggleVoice, cancelAutoSend }) {
       }
     };
 
-    // 給雲端完整等待最終結果(不搶跑):期間到達的 final 會更新 core.getText(),
-    // finalize 在窗口結束時讀取最新值,不會漏掉句尾。AetherMesh HTTP batch 需更久,
-    // 窗口已涵蓋。
+    // 即使当前已有 interim，也必须完整等待：期间到达的 final 会更新 core.getText()，
+    // finalize 在窗口结束时读取最新值，因此不会漏掉句尾。
     pendingStartedMic = startedMic;
     finalizeTimer = setTimeout(finalize, FINAL_TRANSCRIPT_WAIT_MS);
   }

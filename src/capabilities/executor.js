@@ -3,48 +3,40 @@ import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { upsertPrefetchTask, removePrefetchTask, listPrefetchTasks, setConfig as dbSetConfig, getRecentActionLogs } from '../db.js'
-import { emitEvent, setStickyEvent } from '../runtime/events.js'
+import { emitEvent, setStickyEvent } from '../events.js'
 import { getTerminalStreamSnapshot, recordTerminalStreamEvent } from '../terminal-stream.js'
 import { streamToolFileWriteExecutionPreview } from '../write-file-preview.js'
-import { stringifyJsonForTransport } from '../runtime/json-unicode.js'
 import { setCustomInterval as setTickerInterval, getStatus as getTickerStatus } from '../ticker.js'
 import { setHotspotPanelState, getHotspotPanelState } from '../hotspots.js'
 import { setWorldcupPanelState, getWorldcupPanelState } from '../worldcup.js'
 import { setTyphoonPanelState, getTyphoonPanelState } from '../typhoon.js'
 import { setPersonCardPanelState, getPersonCardPanelState, getPersonCard } from '../person-cards.js'
-import { setKnowledgePanelState, getKnowledgePanelState } from '../knowledge/panel-state.js'
-import { DOC_TOPICS, setDocPanelState, getDocPanelState } from '../docs.js'
+import { setDocPanelState, getDocPanelState } from '../docs.js'
 import { setUserLocation } from '../weather.js'
 import { getAgentById, isDelegationAllowed } from '../agents/registry.js'
 import { installTool, uninstallTool, listInstalledTools, isInstalledTool, executeInstalledTool, getInstalledToolSchema } from './marketplace/index.js'
 import { execManageToolFactory } from './tool-factory.js'
-import { TOOL_SCHEMAS, getToolSchema } from './schemas.js'
+import { TOOL_SCHEMAS } from './schemas.js'
 import { TOOL_GROUPS } from '../memory/tool-router.js'
 import { findCapabilitiesByQuery } from './capability-registry.js'
 import { throwIfAborted } from './abort-utils.js'
 import { execUISet } from './tools/scene.js'
 import { SANDBOX_ROOT } from './sandbox.js'
-import { paths } from '../paths.js'
 import { sceneStore } from '../scene/scene-store.js'
 import { sceneClientCount } from '../scene/scene-server.js'
 import { evaluateToolPolicy } from './tool-policy.js'
 import { inferToolStatus, writeToolAuditLog } from './tool-audit.js'
-import { execDeleteFile, execEditFile, execListDir, execMakeDir, execReadFile, execWriteFile } from './tools/filesystem.js'
-import { execBackgroundCommand, execCommand, execDownloadFile, execKillProcess, execListProcesses, execQuickCommand, execRunCommand, execTaskCommand } from './tools/shell.js'
+import { execDeleteFile, execListDir, execMakeDir, execReadFile, execWriteFile } from './tools/filesystem.js'
+import { execBackgroundCommand, execCommand, execDownloadFile, execKillProcess, execListProcesses, execQuickCommand, execTaskCommand } from './tools/shell.js'
 import { execInstallSoftware, listSoftwareInstallJobs } from './tools/software-install.js'
 import { execDowngradeMemory, execMergeMemories, execProbeMemory, execRecallMemory, execSearchMemory, execSkipConsolidation, execSkipRecognition, execUpsertMemory } from './tools/memory.js'
-import { execImportKnowledge, execInspectKnowledgeSource, execManageKnowledgeRegion, execSearchKnowledge } from './tools/knowledge.js'
 import { execManageReminder } from './tools/reminders.js'
 import { execGenerateImage, execGenerateLyrics, execGenerateMusic, execMediaMode, execMusic, execSpeak } from './tools/media.js'
 import { execAnalyzeImage, execManageApiCapability, execRunApiCapability } from './tools/api-capability.js'
 import { execManageRule } from './tools/rules.js'
-import { execManageInformationSubscription } from './tools/information-subscriptions.js'
 import { execBrowserSetDisplayMode } from './tools/browser-display.js'
-import { execBrowserDownloadManage } from './tools/browser-downloads.js'
-import { execStartBrowserDownloadTask } from './tools/browser-download-task.js'
 import { execBrowserClearData } from './tools/browser-data.js'
 import { execSystemBrowserOpen } from './tools/system-browser.js'
-import { execSystemMusic } from './tools/macos-music.js'
 import { isExplicitAgentBrowserDataDeletionRequest } from '../mcp/browser-data-intent.js'
 import { runWorkReview } from '../review/reviewer.js'
 import { CAPABILITY_DEMO_INTRO, runCapabilityDemo } from '../capability-demo.js'
@@ -62,10 +54,6 @@ export { detectOpenFollowupQuestion } from '../runtime/delivery.js'
 
 import { config, setSecurity } from '../config.js'
 import { isExternalChannel } from '../identity.js'
-
-// 跟踪本轮 generate_image 生成的图片 URL，自动注入到 send_message 的内容中
-const pendingGenImageUrls = new Set()
-let pendingGenImageFromCurrentTurn = false  // 标记 pendingGenImageUrls 是否来自本轮调用
 
 // 工具执行器：根据工具名和参数执行对应操作，返回结果字符串
 function inferFileWritePreviewOutcome(result = '') {
@@ -247,16 +235,12 @@ async function executeToolUnchecked(name, args, context = {}) {
         return await execListDir(args, context)
       case 'write_file':
         return await execWriteFile(args, context)
-      case 'edit_file':
-        return await execEditFile(args, context)
       case 'delete_file':
         return await execDeleteFile(args, context)
       case 'make_dir':
         return await execMakeDir(args, context)
       case 'install_software':
         return await execInstallSoftware(args, context)
-      case 'run_command':
-        return await execShellToolAndMaybeCloseWritePreview(execRunCommand, args, context)
       case 'exec_command':
         return await execShellToolAndMaybeCloseWritePreview(execCommand, args, context)
       case 'exec_quick_command':
@@ -285,29 +269,14 @@ async function executeToolUnchecked(name, args, context = {}) {
         return await execDowngradeMemory(args)
       case 'skip_consolidation':
         return await execSkipConsolidation(args)
-      case 'manage_knowledge_region':
-        return await execManageKnowledgeRegion(args)
-      case 'import_knowledge':
-        return await execImportKnowledge(args)
-      case 'search_knowledge':
-        return await execSearchKnowledge(args)
-      case 'inspect_knowledge_source':
-        return await execInspectKnowledgeSource(args)
       case 'speak':
         return await execSpeak(args, context)
       case 'generate_lyrics':
         return await execGenerateLyrics(args)
       case 'generate_music':
         return await execGenerateMusic(args)
-      case 'generate_image': {
-        const genResult = await execGenerateImage(args)
-        // 从工具结果中提取图片 URL，供稍后的 send_message 自动注入
-        pendingGenImageUrls.clear()
-        pendingGenImageFromCurrentTurn = true
-        const urlMatches = String(genResult).match(/(\/media\/chat\/[^\s)\]]+)/g)
-        if (urlMatches) for (const url of urlMatches) pendingGenImageUrls.add(url)
-        return genResult
-      }
+      case 'generate_image':
+        return await execGenerateImage(args)
       case 'set_tick_interval':
         return execSetTickInterval(args)
       case 'media_mode':
@@ -322,16 +291,7 @@ async function executeToolUnchecked(name, args, context = {}) {
         return execOpenDocPanel(args)
       case 'person_card_mode':
         return execPersonCardMode(args)
-      case 'knowledge_cortex_mode':
-        return execKnowledgeCortexMode(args)
       case 'music':
-        if (process.platform === 'darwin') {
-          return JSON.stringify({
-            ok: false,
-            tool: 'music',
-            error: 'Bailongma local music is unavailable on macOS; use system_music for Music.app',
-          })
-        }
         // 注意：放歌/搜索等耗时工具的"在找…"即时回应已统一在 llm.js 工具循环（ackSent）里发，
         // 覆盖所有耗时工具且保证一个 turn 只应一声，这里不再单独发，避免重复两条。
         return await execMusic(args)
@@ -342,22 +302,14 @@ async function executeToolUnchecked(name, args, context = {}) {
         return execManagePrefetchTask(args)
       case 'manage_rule':
         return execManageRule(args)
-      case 'manage_information_subscription':
-        return execManageInformationSubscription(args, context)
       case 'ui_set':
         return execUISet(args)
       case 'browser_set_display_mode':
         return execBrowserSetDisplayMode(args, context)
-      case 'start_browser_download_task':
-        return await execStartBrowserDownloadTask(args, context)
-      case 'browser_download_manage':
-        return await execBrowserDownloadManage(args, context)
       case 'browser_clear_data':
         return await execBrowserClearData(args, context)
       case 'system_browser_open':
         return await execSystemBrowserOpen(args, context)
-      case 'system_music':
-        return await execSystemMusic(args, context)
       case 'capability_demo':
         return execCapabilityDemo(args, context)
       case 'focus_banner':
@@ -483,58 +435,14 @@ async function execExpress({ target_id, content, channel = 'AUTO', format = 'tex
     // 语音表达：先发文字消息再生成语音
     const sendResult = await execSendMessage({ target_id, content, channel }, context)
     if (!commandResultLooksSuccessful(sendResult)) return sendResult
-    const speakArgs = { text: content }
-    if (context.target_name || context.target_display_name) {
-      speakArgs.target_person = context.target_name || context.target_display_name
-    }
-    return await execSpeak(speakArgs, context)
+    return await execSpeak({ text: content }, context)
   }
   // 默认：文字表达
   return await execSendMessage({ target_id, content, channel }, context)
 }
 
-// 决议出站消息的真实投递目标：
-// 输入 target_id（可能是 canonical ID:000001 或带前缀的外部 ID）+ channel 偏好（WECHAT/DISCORD/FEISHU/WECOM/TUI/AUTO）+ ctx
-// 输出 { externalTargetId, deliveryChannel, isLocal, reason }
-//   - externalTargetId: 传给 dispatchSocialMessage 的 ID（本地投递时为 null）
-//   - deliveryChannel: conversations.channel 字段实际值（数据库格式，如 WECHAT_CLAWBOT/TUI）
-//   - isLocal: true 时不调外部 dispatch，只走本地 SSE
-//   - reason: 失败时给 LLM 的提示
-// send_message：注入 pendingGenImageUrls 后委托 deliverMessage
-// 只有当消息不包含图片时才注入；如果消息已有图片则跳过，避免重复
-// 只有当 generate_image 是本轮调用的才替换假的图片 URL（避免用上一轮的旧图）
-async function execSendMessage({ target_id, content = '', channel = 'AUTO', image_path, media_path }, context = {}) {
-  const contentHasImageUrl = content && /!\[.*?\]\(\/media\/chat\/([^)\s]+)\)/.test(content)
-  if (!media_path && !image_path && pendingGenImageUrls.size > 0 && !contentHasImageUrl && pendingGenImageFromCurrentTurn) {
-    // 本轮调用了 generate_image，内容没有图片 — 注入 pending URL
-    content += '\n\n' + [...pendingGenImageUrls].map(u => `![generated image](${u})`).join('\n')
-    pendingGenImageUrls.clear()
-    pendingGenImageFromCurrentTurn = false
-  } else if (contentHasImageUrl && pendingGenImageUrls.size > 0 && pendingGenImageFromCurrentTurn) {
-    // 本轮调用了 generate_image，内容包含图片 — 检查是否真实存在，如果模型幻觉了 URL 则用真实的替换
-    const fakeMatches = String(content).matchAll(/!\[.*?\]\(\/media\/chat\/([^)\s]+)\)/g)
-    let newContent = content
-    for (const match of fakeMatches) {
-      const url = match[0]
-      const filename = match[1]
-      const fakePath = path.join(paths.mediaDir, path.basename(filename))
-      if (!fs.existsSync(fakePath)) {
-        const realUrl = [...pendingGenImageUrls][0]
-        if (realUrl) {
-          console.log(`[execSendMessage] 检测到模型幻觉的图片 URL: ${url}，替换为真实 URL: ${realUrl}`)
-          newContent = newContent.replace(url, `![generated image](${realUrl})`)
-        }
-      }
-    }
-    if (newContent !== content) content = newContent
-    pendingGenImageUrls.clear()
-    pendingGenImageFromCurrentTurn = false
-  } else {
-    // generate_image 不是本轮调用的 — 清空任何旧的 pending URLs，避免误用
-    pendingGenImageUrls.clear()
-    pendingGenImageFromCurrentTurn = false
-  }
-  return await deliverMessage({ target_id, content, channel, image_path, media_path }, context)
+async function execSendMessage(args, context = {}) {
+  return await deliverMessage(args, context)
 }
 
 function toolJson(payload) {
@@ -619,59 +527,22 @@ function execFindTool({ query } = {}, context = {}) {
   // 不把已是 CORE 的工具当"新发现"返回（模型本来就有），减少噪声。
   const ALWAYS_PRESENT = new Set(['find_tool', 'recall_memory', 'ui_set'])
   const found = [...matched].filter(name => !ALWAYS_PRESENT.has(name))
-  // Exact public tool names are the strongest possible discovery signal. Put
-  // them first without dropping broader semantic matches. This prevents a
-  // query such as "browser_close 关闭浏览器" from burying browser_close behind a
-  // long group of generic browser tools.
-  const exactNames = found.filter(name => terms.includes(String(name).toLowerCase()))
-  // Keep display-mode selection first for browser discovery because it is a
-  // mandatory precondition for navigation/page interaction. Do not truncate
-  // the remaining matches: find_tool promises that every reachable match it
-  // reports can be loaded into the next provider request.
-  const browserCapabilityMatched = capHits.some(cap => cap.id === 'interactive-browser')
-  const remainingFound = found.filter(name => !exactNames.includes(name))
-  const displayFirst = browserCapabilityMatched
-    && exactNames.length === 0
-    && remainingFound.includes('browser_set_display_mode')
-  const prioritizedFound = [
-    ...exactNames,
-    ...(displayFirst ? ['browser_set_display_mode'] : []),
-    ...remainingFound.filter(name => !displayFirst || name !== 'browser_set_display_mode'),
-  ]
 
-  if (prioritizedFound.length === 0) {
+  if (found.length === 0) {
     return toolJson({
       ok: true, tool: 'find_tool', query, loaded: [], matches: [],
       capabilities,
-      retryable: true,
-      retry_strategies: ['exact_tool_name', 'action_and_object', 'chinese_english_synonyms', 'broader_capability_category'],
-      note: '本次查询没有找到匹配工具，但不代表能力不存在。请换用未试过的查询策略继续调用 find_tool；同一轮最多尝试 4 个不同查询。',
+      note: '没找到匹配的工具。换个说法再试，或直接告诉用户这件事现在做不了。可调 list_tools 看全部工具。',
     })
   }
 
-  // A discovery result is a promise that the next provider request will
-  // actually include the listed schema.  Filter unreachable catalog names
-  // here instead of silently dropping them later in getToolSchemas.
-  const unavailable = prioritizedFound.filter(name => !getToolSchema(name))
-  const loadable = prioritizedFound.filter(name => getToolSchema(name))
   const describe = (name) => {
-    const s = getToolSchema(name)
+    const s = TOOL_SCHEMAS[name] || getInstalledToolSchema(name) || getMcpToolSchema(name)
     const desc = s?.function?.description || ''
     const req = s?.function?.parameters?.required || []
     return { name, description: desc.slice(0, 200), required_params: req }
   }
-  const matches = loadable.map(describe)
-
-  if (matches.length === 0) {
-    return toolJson({
-      ok: false,
-      tool: 'find_tool',
-      query,
-      loaded: [],
-      unavailable,
-      error: '找到相关工具名称，但当前没有可调用的 schema。对应 MCP/扩展可能尚未连接或加载失败。',
-    })
-  }
+  const matches = found.slice(0, 8).map(describe)
 
   return toolJson({
     ok: true,
@@ -679,10 +550,8 @@ function execFindTool({ query } = {}, context = {}) {
     query,
     loaded: matches.map(m => m.name),
     matches,
-    unavailable,
     capabilities,
     note: '这些工具已为本轮装载——现在直接调用你需要的那个即可，不必再 find_tool。' +
-      (unavailable.length ? ` 未装载的工具：${unavailable.join(', ')}。它们当前没有可调用 schema。` : '') +
       (capabilities.length ? '相关能力的工作流见 capabilities 字段，按它行动。' : ''),
   })
 }
@@ -767,7 +636,6 @@ function execCapabilityDemo(args = {}, context = {}) {
     started: true,
     delivered: true,
     message_sent: true,
-    terminal_delivery: true,
     spoken: true,
     spoken_text: spokenText,
     intro_text: CAPABILITY_DEMO_INTRO,
@@ -859,7 +727,7 @@ function execTyphoonMode(args = {}) {
 function execOpenDocPanel(args = {}) {
   const action = String(args.action || 'open').trim().toLowerCase()
   const nextActive = action !== 'close'
-  const validTopics = Object.keys(DOC_TOPICS)
+  const validTopics = ['voice_asr', 'voice_tts', 'voice_config']
 
   // 打开时 topic 必填；关闭时 topic 可省略（沿用当前面板已有的 topicId）
   let topic = args.topic ? String(args.topic).trim() : null
@@ -869,7 +737,6 @@ function execOpenDocPanel(args = {}) {
     else topic = 'voice_config'
   }
 
-  if (nextActive && !topic) topic = getDocPanelState().topicId || 'voice_config'
   const state = setDocPanelState({ active: nextActive, topicId: topic, source: 'agent_tool' })
 
   const effectiveTopic = topic || state.topicId
@@ -938,42 +805,6 @@ function execPersonCardMode(args = {}) {
   return JSON.stringify({ ok: true, tool: 'person_card_mode', state })
 }
 
-function execKnowledgeCortexMode(args = {}) {
-  const action = String(args.action || 'status').trim().toLowerCase()
-  if (!['show', 'open', 'hide', 'close', 'update', 'toggle', 'status'].includes(action)) {
-    return JSON.stringify({ ok: false, tool: 'knowledge_cortex_mode', error: 'unsupported action' })
-  }
-  let nextActive = null
-  if (action === 'show' || action === 'open' || action === 'update') nextActive = true
-  if (action === 'hide' || action === 'close') nextActive = false
-  if (action === 'toggle') nextActive = !getKnowledgePanelState().active
-  const state = typeof nextActive === 'boolean'
-    ? setKnowledgePanelState({
-        active: nextActive,
-        source: 'agent_tool',
-        regionId: args.region_id ?? args.regionId,
-        query: args.query,
-        documentId: args.document_id ?? args.documentId,
-      })
-    : getKnowledgePanelState()
-  if (typeof nextActive === 'boolean') {
-    emitEvent('knowledge_cortex_mode', {
-      action: state.active ? 'show' : 'hide',
-      active: state.active,
-      region_id: state.regionId,
-      query: state.query,
-      document_id: state.documentId,
-      reason: typeof args.reason === 'string' ? args.reason : '',
-    })
-    emitEvent('action', {
-      tool: 'knowledge_cortex_mode',
-      summary: state.active ? '打开知识脑区' : '关闭知识脑区',
-      detail: args.reason || '',
-    })
-  }
-  return JSON.stringify({ ok: true, tool: 'knowledge_cortex_mode', state })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 任务管理工具（通过 context 回调通知 index.js）
 // ─────────────────────────────────────────────────────────────────────────────
@@ -996,7 +827,7 @@ function execSetTask({ description, steps = [] }, context) {
 // snapshot and is therefore verification evidence; an extra browser_snapshot
 // call is no longer required.
 const VERIFY_TOOL_NAMES = new Set(['browser_navigate', 'browser_snapshot', 'browser_find', 'review_work'])
-const ARTIFACT_TOOL_NAMES = new Set(['write_file', 'edit_file', 'make_dir'])
+const ARTIFACT_TOOL_NAMES = new Set(['write_file', 'make_dir'])
 
 function unverifiedDeliveryNotice() {
   try {
@@ -1384,7 +1215,7 @@ async function execDelegateToAgent({ agent_id, prompt: agentPrompt, context: age
       ? [{ path: '/api/chat', body: { model: ollamaModel, messages: [{ role: 'user', content: fullPrompt }], stream: false } },
          { path: '/api/generate', body: { model: ollamaModel, prompt: fullPrompt, stream: false } }]
       : [{ path: '/api/chat', body: { message: fullPrompt, messages: [{ role: 'user', content: fullPrompt }] } },
-         { path: '/v1/responses', body: { input: [{ role: 'user', content: fullPrompt }], stream: false, store: false } },
+         { path: '/v1/chat/completions', body: { messages: [{ role: 'user', content: fullPrompt }] } },
          { path: '/chat', body: { message: fullPrompt } },
          { path: '/query', body: { query: fullPrompt } }]
 
@@ -1393,21 +1224,13 @@ async function execDelegateToAgent({ agent_id, prompt: agentPrompt, context: age
         const res = await fetch(`${base}${ep.path}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: stringifyJsonForTransport(ep.body),
+          body: JSON.stringify(ep.body),
           signal: AbortSignal.timeout(timeoutSec * 1000),
         })
         if (res.ok) {
           const data = await res.json()
-          const responsesText = Array.isArray(data?.output)
-            ? data.output
-                .filter(item => item?.type === 'message')
-                .flatMap(item => Array.isArray(item.content) ? item.content : [])
-                .filter(part => part?.type === 'output_text')
-                .map(part => part.text || '')
-                .join('')
-            : ''
-          const reply = data?.output_text || responsesText || data?.message?.content || data?.response
-            || data?.message || data?.content || JSON.stringify(data)
+          const reply = data?.message?.content || data?.response || data?.message
+            || data?.content || data?.choices?.[0]?.message?.content || JSON.stringify(data)
           return toolJson({ ok: true, agent_id, agent_name: agent.name, reply: String(reply).slice(0, 4000) })
         }
       } catch { /* 尝试下一个端点 */ }

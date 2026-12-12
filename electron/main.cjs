@@ -6,8 +6,8 @@ const IS_LINUX = PLATFORM === 'linux'
 // Windows: 把控制台代码页切到 UTF-8，避免中文 stdout 显示为乱码。
 // 用 stdio:'ignore'+windowsHide：绝不能用 stdio:'inherit' —— 在 Electron 主进程启动最早期
 // 让 chcp 子进程继承 stdout 句柄，会搅乱本进程的 stdout，导致后续 console.log 写到一定量后
-// 阻塞、整个后端 bootstrap 卡死（实测）。npm 的 start/dev/start:backend 通过
-// scripts/start.mjs 在 Windows 启动前设置 UTF-8 代码页；
+// 阻塞、整个后端 bootstrap 卡死（实测）。控制台中文显示的可靠修复在 npm 的 start/dev/
+// start:backend 脚本里（启动前 `chcp 65001 >nul`，在真正显示输出的那个控制台里设码页）；
 // 这里只作无副作用的兜底。
 if (IS_WIN) {
   try {
@@ -15,7 +15,7 @@ if (IS_WIN) {
   } catch (_) {}
 }
 
-const { app, BrowserWindow, session, shell, dialog, Menu, ipcMain, Tray, nativeImage, clipboard, systemPreferences } = require('electron')
+const { app, BaseWindow, BrowserWindow, WebContentsView, View, webContents, session, shell, dialog, Menu, ipcMain, Tray, nativeImage, clipboard, systemPreferences } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const net = require('net')
@@ -26,8 +26,11 @@ const { pathToFileURL } = require('url')
 const { autoUpdater } = require('electron-updater')
 const wakeWord = require('./wake-word.cjs')
 const devLight = require('./dev-board-light.cjs')
+const { BROWSER_EMBED_PARTITION, createBrowserEmbedHost } = require('./browser-embed-host.cjs')
+const { createBrowserDataStore } = require('./browser-data.cjs')
 const { createSafeStorageNotice } = require('./safe-storage-notice.cjs')
-const { configureBundledNodeRuntime } = require('./playwright-runtime.cjs')
+const { createBaiLongmaChromeManager } = require('./bailongma-chrome.cjs')
+const { bundledBrowserRoot, resolveBundledNodeExecutable } = require('./playwright-runtime.cjs')
 const { createTrustedWindowSenderGuard } = require('./trusted-window-senders.cjs')
 const { hasPackagedUpdaterConfig } = require('./updater-config.cjs')
 
@@ -72,68 +75,18 @@ if (PORTABLE_USER_DIR) {
 }
 
 const USER_DIR = app.getPath('userData')
-const UI_LANGUAGE_FILE = path.join(USER_DIR, 'ui-language.json')
-
-function normalizeUiLanguage(value) {
-  const locale = String(value || '').trim().replaceAll('_', '-').toLowerCase()
-  if (locale === 'en' || locale.startsWith('en-')) return 'en-US'
-  if (locale === 'zh' || locale === 'zh-cn' || locale === 'zh-hans' || locale.startsWith('zh-hans-')) return 'zh-CN'
-  return null
-}
-
-function readSavedUiLanguage() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(UI_LANGUAGE_FILE, 'utf8'))
-    return normalizeUiLanguage(parsed?.locale)
-  } catch {
-    return null
-  }
-}
-
-let nativeUiLanguage = readSavedUiLanguage()
-
-function getNativeUiLanguage() {
-  if (nativeUiLanguage) return nativeUiLanguage
-  try { nativeUiLanguage = normalizeUiLanguage(app.getLocale()) } catch {}
-  return nativeUiLanguage || 'zh-CN'
-}
-
-const NATIVE_UI_MESSAGES = Object.freeze({
-  'zh-CN': { showMain: '显示主界面', quit: '退出' },
-  'en-US': { showMain: 'Show Main Window', quit: 'Quit' },
-})
-
-function nativeUiText(key) {
-  return NATIVE_UI_MESSAGES[getNativeUiLanguage()]?.[key] || NATIVE_UI_MESSAGES['zh-CN'][key] || key
-}
-
-function setNativeUiLanguage(locale) {
-  const normalized = normalizeUiLanguage(locale)
-  if (!normalized) throw new Error(`Unsupported UI locale: ${locale}`)
-  const changed = nativeUiLanguage !== normalized
-  nativeUiLanguage = normalized
-  if (changed || !fs.existsSync(UI_LANGUAGE_FILE)) {
-    try {
-      const tmp = `${UI_LANGUAGE_FILE}.tmp`
-      fs.writeFileSync(tmp, JSON.stringify({ locale: normalized }, null, 2), 'utf8')
-      fs.renameSync(tmp, UI_LANGUAGE_FILE)
-    } catch (error) {
-      console.warn('[ui-language] failed to persist locale:', error?.message || error)
-    }
-  }
-  refreshTrayContextMenu()
-  return normalized
-}
-
+app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1')
+app.commandLine.appendSwitch('remote-debugging-port', '0')
 const CODE_ROOT = app.getAppPath()
 const RESOURCE_ROOT = CODE_ROOT
 const BACKEND_ENTRY = path.join(CODE_ROOT, 'src', 'index.js')
 const STARTUP_PAGE = path.join(__dirname, 'startup.html')
-const BUNDLED_NODE_EXECUTABLE = configureBundledNodeRuntime({
+const BUNDLED_NODE_EXECUTABLE = resolveBundledNodeExecutable({
   isPackaged: app.isPackaged,
   resourcesPath: process.resourcesPath,
   projectRoot: CODE_ROOT,
 })
+if (BUNDLED_NODE_EXECUTABLE) process.env.BAILONGMA_MCP_NODE_PATH = BUNDLED_NODE_EXECUTABLE
 
 function isTlsBackend() {
   return Boolean(
@@ -450,6 +403,89 @@ const safeStorageNotice = createSafeStorageNotice({
 globalThis.bailongmaRequestSafeStorageAccessSync = purpose => (
   safeStorageNotice.requestSync(purpose)
 )
+// The dedicated profile is deliberately under BaiLongma application data and
+// never reads, imports, or attaches to the user's daily Chrome profile.
+const bailongmaChrome = createBaiLongmaChromeManager({
+  userDataDir: USER_DIR,
+  bundledBrowserRoot: bundledBrowserRoot({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    projectRoot: CODE_ROOT,
+  }),
+})
+const embeddedBrowserSession = () => session.fromPartition(BROWSER_EMBED_PARTITION)
+const browserDataStore = createBrowserDataStore({
+  historyFile: path.join(USER_DIR, 'browser', 'history.json'),
+  getSession: embeddedBrowserSession,
+})
+
+async function assertEmbeddedBrowserNavigationAllowed(url) {
+  const [{ assertWebUrlAllowed }, { config: runtimeConfig }] = await Promise.all([
+    import(pathToFileURL(path.join(CODE_ROOT, 'src', 'capabilities', 'tools', 'web', 'url-policy.js')).href),
+    import(pathToFileURL(path.join(CODE_ROOT, 'src', 'config.js')).href),
+  ])
+  return assertWebUrlAllowed(url, {
+    allowPrivateNetwork: () => runtimeConfig.security?.browserPrivateNetwork === true,
+  })
+}
+
+const browserEmbedHost = createBrowserEmbedHost({
+  WebContentsView,
+  View,
+  BrowserWindow,
+  BaseWindow,
+  isAppQuitting: () => app.isQuiting === true,
+  onNavigation: entry => browserDataStore.recordVisit(entry),
+  assertNavigationAllowed: assertEmbeddedBrowserNavigationAllowed,
+  nativeRequestGuard: true,
+})
+
+function readDevToolsActivePort() {
+  try {
+    const [line] = fs.readFileSync(path.join(USER_DIR, 'DevToolsActivePort'), 'utf8').split(/\r?\n/)
+    const port = Number(line)
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null
+  } catch {
+    return null
+  }
+}
+
+function readLocalJson(port, pathname) {
+  return new Promise((resolve, reject) => {
+    const request = http.get({ hostname: '127.0.0.1', port, path: pathname, timeout: 2_000 }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(chunk))
+      response.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) }
+        catch (error) { reject(error) }
+      })
+    })
+    request.on('timeout', () => request.destroy(new Error('CDP target lookup timed out')))
+    request.on('error', reject)
+  })
+}
+
+async function resolveBrowserEmbedCdpTarget() {
+  const target = browserEmbedHost.getTarget()
+  if (!target) return null
+  const port = readDevToolsActivePort()
+  if (!port) return { ...target, cdpEndpoint: null, targetId: null }
+  const cdpEndpoint = `http://127.0.0.1:${port}`
+  try {
+    const targets = await readLocalJson(port, '/json/list')
+    const match = Array.isArray(targets)
+      ? targets.find(candidate => {
+          if (!candidate?.id) return false
+          try { return webContents.fromDevToolsTargetId(candidate.id)?.id === target.webContentsId }
+          catch { return false }
+        })
+      : null
+    return { ...target, cdpEndpoint, targetId: match?.id || null }
+  } catch (error) {
+    console.warn('[browser-embed] unable to resolve CDP target:', error?.message || error)
+    return { ...target, cdpEndpoint, targetId: null }
+  }
+}
 let backendPort = 0
 let tray = null
 let focusBannerWindow = null
@@ -464,6 +500,22 @@ global.focusBannerBridge = focusBannerBridge
 const terminalStreamBridge = new EventEmitter()
 global.terminalStreamBridge = terminalStreamBridge
 global.getBailongmaWindowLayoutSnapshot = getBailongmaWindowLayoutSnapshot
+globalThis.bailongmaChromeBridge = Object.freeze({
+  ensureEndpoint: async () => {
+    if (!browserEmbedHost.getTarget() && mainWindow && !mainWindow.isDestroyed()) {
+      await browserEmbedHost.prime(mainWindow)
+    }
+    const target = await resolveBrowserEmbedCdpTarget()
+    if (!target?.cdpEndpoint || !target?.targetId) {
+      throw new Error('BaiLongma live browser DevTools target is unavailable')
+    }
+    return target.cdpEndpoint
+  },
+  getTarget: async () => resolveBrowserEmbedCdpTarget(),
+  closePage: () => browserEmbedHost.closePage(),
+  clearData: options => browserDataStore.clearData(options),
+  getState: () => browserEmbedHost.getTarget(),
+})
 global.bailongmaAppControl = {
   restart() {
     console.log('[main] restart requested')
@@ -485,7 +537,7 @@ function sendUpdaterStatus(payload = {}) {
   })
 }
 
-const EXPECTED_BETTER_SQLITE3_VERSION = require('../package.json').dependencies?.['better-sqlite3']
+const EXPECTED_BETTER_SQLITE3_VERSION = '12.8.0'
 
 function validatePackagedNativeModules() {
   if (IS_DEV) return
@@ -497,10 +549,6 @@ function validatePackagedNativeModules() {
   const virtualModuleRoot = path.join(appPath, 'node_modules', 'better-sqlite3')
   const nativePath = path.join(moduleRoot, 'build', 'Release', 'better_sqlite3.node')
   const issues = []
-
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(EXPECTED_BETTER_SQLITE3_VERSION || '')) {
-    issues.push(`better-sqlite3 must use an exact package version; found ${EXPECTED_BETTER_SQLITE3_VERSION || 'missing'}`)
-  }
 
   try {
     const nativeStat = fs.statSync(nativePath)
@@ -615,7 +663,7 @@ function waitForBackend(port, timeoutMs = 30000) {
 async function loadStartupPage(targetWindow = mainWindow) {
   if (!targetWindow || targetWindow.isDestroyed()) return
   emitStartupProgress({ id: 'window', status: 'running', message: '正在打开桌面窗口' })
-  await targetWindow.loadFile(STARTUP_PAGE, { query: { lang: getNativeUiLanguage() } })
+  await targetWindow.loadFile(STARTUP_PAGE)
   emitStartupProgress({ id: 'window', status: 'done', message: '桌面窗口已打开' })
 }
 
@@ -732,6 +780,7 @@ async function createWindow({
 
   window.on('closed', () => {
     if (window === mainWindow) {
+      browserEmbedHost.releaseWindow(window)
       mainWindow = null
     }
   })
@@ -771,6 +820,7 @@ async function replaceStartupWithMainApp() {
     )
 
     const shouldShow = !hasStartupWindow || startupWindow.isVisible()
+    if (hasStartupWindow) browserEmbedHost.transferMainWindow(startupWindow, readyWindow)
     mainWindow = readyWindow
     browserEmbedSenderGuard.revokeReplacement(readyWindow)
     if (wasFullScreen) readyWindow.setFullScreen(true)
@@ -802,21 +852,14 @@ function setupTray() {
   tray = new Tray(trayImage)
   tray.setToolTip('Bailongma')
 
-  refreshTrayContextMenu()
-  tray.on('double-click', () => { showMainWindow().catch(() => {}) })
-  if (IS_MAC) tray.on('click', () => { showMainWindow().catch(() => {}) })
-}
-
-function refreshTrayContextMenu() {
-  if (!tray || tray.isDestroyed()) return
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: nativeUiText('showMain'),
+      label: '显示主界面',
       click: () => { showMainWindow().catch(() => {}) },
     },
     { type: 'separator' },
     {
-      label: nativeUiText('quit'),
+      label: '退出',
       click: () => {
         app.isQuiting = true
         app.quit()
@@ -825,6 +868,8 @@ function refreshTrayContextMenu() {
   ])
 
   tray.setContextMenu(contextMenu)
+  tray.on('double-click', () => { showMainWindow().catch(() => {}) })
+  if (IS_MAC) tray.on('click', () => { showMainWindow().catch(() => {}) })
 }
 
 function createFocusBannerWindow({ task = '', current_step = '', tasks = [] } = {}) {
@@ -866,7 +911,7 @@ function createFocusBannerWindow({ task = '', current_step = '', tasks = [] } = 
     return false
   })
 
-  focusBannerWindow.loadURL(backendUrl(backendPort, `/focus-banner.html?lang=${encodeURIComponent(getNativeUiLanguage())}`))
+  focusBannerWindow.loadFile(path.join(RESOURCE_ROOT, 'focus-banner.html'))
 
   focusBannerWindow.webContents.once('did-finish-load', () => {
     if (!focusBannerWindow || focusBannerWindow.isDestroyed()) return
@@ -1443,11 +1488,6 @@ function setupAutoUpdater() {
   }
 
   autoUpdater.autoDownload = false
-  // Marks updater traffic so the update gateway can issue short-lived OSS URLs.
-  // This is an application marker, not a user credential.
-  autoUpdater.requestHeaders = {
-    'X-Bailongma-Updater': 'BailongmaUpdater/2',
-  }
   // Avoid applying an already downloaded update while Windows is shutting down.
   // The renderer still installs explicitly through updater:quit-and-install.
   autoUpdater.autoInstallOnAppQuit = false
@@ -1498,17 +1538,15 @@ function setupAutoUpdater() {
 }
 
 ipcMain.handle('app:get-version', () => app.getVersion())
-ipcMain.handle('voice:open-microphone-settings', async (event) => {
-  browserEmbedSenderGuard.requireTrustedSender(event)
-  // 固定系统设置地址，不接受渲染进程传入任意 URL。
-  const url = process.platform === 'darwin'
-    ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone'
-    : process.platform === 'win32' ? 'ms-settings:privacy-microphone' : null
-  if (!url) return { opened: false }
-  await shell.openExternal(url)
-  return { opened: true }
+ipcMain.handle('clipboard:write-image', async (_event, dataUrl) => {
+  try {
+    const buf = Buffer.from(dataUrl.replace(/^data:image\/[a-z]+;base64,/, ''), 'base64')
+    clipboard.writeImage(nativeImage.createFromBuffer(buf))
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) }
+  }
 })
-ipcMain.handle('ui:set-language', (_event, locale) => ({ locale: setNativeUiLanguage(locale) }))
 ipcMain.handle('startup:get-progress', () => cloneStartupProgressState())
 ipcMain.handle('window:is-full-screen', (event) => {
   const targetWindow = BrowserWindow.fromWebContents(event.sender)
@@ -1522,6 +1560,20 @@ ipcMain.handle('window:set-title-bar-theme', (event, theme) => {
   targetWindow.setTitleBarOverlay(windowsTitleBarOverlay(normalizedTheme))
   return true
 })
+
+function requireMainWindowSender(event) {
+  return browserEmbedSenderGuard.requireTrustedSender(event)
+}
+
+ipcMain.handle('browser-embed:update', (event, options) => (
+  browserEmbedHost.update(requireMainWindowSender(event), options)
+))
+ipcMain.handle('browser-embed:hide', event => (
+  browserEmbedHost.hide(requireMainWindowSender(event))
+))
+ipcMain.handle('browser-embed:get-state', event => (
+  browserEmbedHost.getState(requireMainWindowSender(event))
+))
 
 ipcMain.handle('system-screenshot:get-latest', async (_event, options = {}) => {
   const maxAgeMs = Number(options?.maxAgeMs || 15 * 60 * 1000)
@@ -1635,13 +1687,16 @@ let browserShutdownComplete = false
 app.on('before-quit', (event) => {
   app.isQuiting = true
   if (browserShutdownComplete) {
+    browserEmbedHost.destroyAll()
     return
   }
   const shutdowns = [
     globalThis.shutdownBailongmaMcpClients,
+    () => bailongmaChrome.stopOwnedChrome(),
   ].filter(shutdown => typeof shutdown === 'function')
   if (shutdowns.length === 0) {
     browserShutdownComplete = true
+    browserEmbedHost.destroyAll()
     return
   }
   event.preventDefault()
@@ -1651,7 +1706,7 @@ app.on('before-quit', (event) => {
   let browserShutdownTimer
   browserShutdownBeforeQuit = Promise.race([
     Promise.allSettled(shutdowns.map(shutdown => Promise.resolve().then(() => shutdown()))),
-    new Promise(resolve => { browserShutdownTimer = setTimeout(resolve, 45_000) }),
+    new Promise(resolve => { browserShutdownTimer = setTimeout(resolve, 5_000) }),
   ]).finally(() => {
     clearTimeout(browserShutdownTimer)
     browserShutdownComplete = true

@@ -1,6 +1,5 @@
 import { buildHeartbeatSystemPromptPreview } from '../../system-prompt-preview.js'
 import { getHotspots, getHotspotPanelState, setHotspotPanelState } from '../../hotspots.js'
-import { getHotspotEvents } from '../../hotspot-events.js'
 import { getWorldcup, getWorldcupPanelState, setWorldcupPanelState } from '../../worldcup.js'
 import { getTyphoons, getTyphoonPanelState, setTyphoonPanelState } from '../../typhoon.js'
 import { DOC_TOPICS, getDocPanelState, setDocPanelState } from '../../docs.js'
@@ -27,20 +26,6 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
     return true
   }
 
-  if (req.method === 'GET' && url.pathname === '/hotspot-events') {
-    getHotspotEvents({
-      force: /^(1|true|yes)$/i.test(url.searchParams.get('refresh') || ''),
-    })
-      .then((events) => jsonResponse(res, 200, events))
-      .catch((err) => jsonResponse(res, 502, {
-        ok: false,
-        error: err.message,
-        refreshMinutes: 15,
-        events: [],
-      }))
-    return true
-  }
-
   if (url.pathname === '/hotspot-state') {
     if (req.method === 'GET') {
       jsonResponse(res, 200, { ok: true, state: getHotspotPanelState() })
@@ -53,7 +38,7 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
         const state = setHotspotPanelState({ active, source: body.source || 'brain-ui' })
         jsonResponse(res, 200, { ok: true, state })
       } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
+        jsonResponse(res, 400, { ok: false, error: err.message })
       }
       return true
     }
@@ -86,7 +71,7 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
         const state = setWorldcupPanelState({ active, source: body.source || 'brain-ui' })
         jsonResponse(res, 200, { ok: true, state })
       } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
+        jsonResponse(res, 400, { ok: false, error: err.message })
       }
       return true
     }
@@ -113,7 +98,7 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
         const state = setTyphoonPanelState({ active: parseBooleanish(body.active), source: body.source || 'brain-ui' })
         jsonResponse(res, 200, { ok: true, state })
       } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
+        jsonResponse(res, 400, { ok: false, error: err.message })
       }
       return true
     }
@@ -131,7 +116,7 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
         const state = setDocPanelState({ active, topicId: body.topicId || null, source: body.source || 'brain-ui' })
         jsonResponse(res, 200, { ok: true, state })
       } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
+        jsonResponse(res, 400, { ok: false, error: err.message })
       }
       return true
     }
@@ -177,30 +162,7 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
         })
         jsonResponse(res, 200, { ok: true, state })
       } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
-      }
-      return true
-    }
-  }
-
-  if (url.pathname === '/knowledge-panel-state') {
-    if (req.method === 'GET') {
-      jsonResponse(res, 200, { ok: true, state: getKnowledgePanelState() })
-      return true
-    }
-    if (req.method === 'POST') {
-      try {
-        const body = await readJsonBody(req)
-        const state = setKnowledgePanelState({
-          active: parseBooleanish(body.active),
-          source: body.source || 'brain-ui',
-          regionId: body.region_id ?? body.regionId,
-          query: body.query,
-          documentId: body.document_id ?? body.documentId,
-        })
-        jsonResponse(res, 200, { ok: true, state })
-      } catch (err) {
-        jsonResponse(res, err.statusCode === 413 ? 413 : 400, { ok: false, error: err.message })
+        jsonResponse(res, 400, { ok: false, error: err.message })
       }
       return true
     }
@@ -218,6 +180,16 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
 
   if (req.method === 'GET' && url.pathname === '/agent-profile') {
     jsonResponse(res, 200, { name: getAgentName() })
+    return true
+  }
+
+  if (req.method === 'GET' && url.pathname === '/environment-panel') {
+    jsonResponse(res, 200, {
+      ok: true,
+      agentName: getAgentName(),
+      ...getGeoWeatherSnapshot(),
+      serverTime: new Date().toISOString(),
+    })
     return true
   }
 
@@ -299,16 +271,6 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
       } catch (err) {
         jsonResponse(res, 500, { ok: false, error: err.message })
       }
-    })()
-    return true
-  }
-
-  if (req.method === 'GET' && url.pathname === '/environment-panel') {
-    jsonResponse(res, 200, {
-      ok: true,
-      agentName: getAgentName(),
-      ...getGeoWeatherSnapshot(),
-      serverTime: new Date().toISOString(),
     })
     return true
   }
@@ -373,5 +335,26 @@ export async function handlePanelRoutes(req, res, url, { getStateSnapshot = null
     return true
   }
 
-  return false
+  
+  // GET /knowledge-panel
+  if (req.method === "GET" && url.pathname === "/knowledge-panel") {
+    jsonResponse(res, 200, {
+      ok: true,
+      ...getKnowledgePanelState(),
+    })
+    return true
+  }
+
+  // POST /knowledge-panel
+  if (req.method === "POST" && url.pathname === "/knowledge-panel") {
+    readJsonBody(req)
+      .then((body) => {
+        const ok = setKnowledgePanelState(body)
+        jsonResponse(res, 200, { ok })
+      })
+      .catch((err) => jsonResponse(res, 400, { ok: false, error: err.message }))
+    return true
+  }
+
+return false
 }

@@ -89,6 +89,13 @@ export async function handleSettingsRoutes(req, res, url, { requireLocalOrToken,
         thinking: config.thinking === true,
         contextWindow: getContextWindowConfig(),
         apiKey: config.apiKey || '',
+        imageGenModel: config.imageGenModel || '',
+        imageEngine: config.imageEngine || '',
+        comfyuiBaseURL: config.comfyuiBaseURL || '',
+        comfyuiCheckpoint: config.comfyuiCheckpoint || '',
+        comfyuiWorkflowPath: config.comfyuiWorkflowPath || '',
+        comfyuiToken: config.comfyuiToken || '',
+        comfyuiResolution: config.comfyuiResolution || '',
       },
       providers: getProviderSummaries(),
       minimax: {
@@ -117,9 +124,10 @@ export async function handleSettingsRoutes(req, res, url, { requireLocalOrToken,
 
   if (req.method === 'POST' && url.pathname === '/settings/model') {
     try {
-      const { provider, apiKey, model, baseURL, apiFormat, reasoningControl } = await readJsonBody(req)
-      const result = provider || apiKey || baseURL || apiFormat !== undefined || reasoningControl !== undefined
-        ? await saveLLMSettings({ provider, apiKey, model, baseURL, apiFormat, reasoningControl })
+      const { provider, apiKey, model, baseURL, apiFormat, reasoningControl, imageGenModel, imageEngine, comfyuiBaseURL, comfyuiCheckpoint, comfyuiWorkflowPath, comfyuiToken, comfyuiResolution } = await readJsonBody(req)
+      const hasLlmFields = [provider, apiKey, baseURL, apiFormat, reasoningControl, imageGenModel, imageEngine, comfyuiBaseURL, comfyuiCheckpoint, comfyuiWorkflowPath, comfyuiToken, comfyuiResolution].some(v => v !== undefined)
+      const result = hasLlmFields
+        ? await saveLLMSettings({ provider, apiKey, model, baseURL, apiFormat, reasoningControl, imageGenModel, imageEngine, comfyuiBaseURL, comfyuiCheckpoint, comfyuiWorkflowPath, comfyuiToken, comfyuiResolution })
         : switchModel(model)
       emitEvent('model_switched', result)
       jsonResponse(res, 200, { ok: true, ...result })
